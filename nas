@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.10"
+VERSION = "9.11"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 BACKUP_DIR = Path(os.environ.get("NAS_BACKUP_DIR", "/var/backups/nas"))
@@ -915,19 +915,19 @@ def cmd_share_add(args) -> None:
         "comment": args.comment,
         "browseable": "no" if args.hidden else "yes",
         "read only": "yes" if args.read_only else "no",
-        "guest ok": "yes" if args.guest else "no",
+        # 不再提供来宾选项；显式清除旧配置里的 guest ok
+        "guest ok": None,
         # 属主固定 root，新建内容继承目录属主；权限只通过 ACL 授予
-        "inherit owner": "windows and unix",
-        "create mask": "0770",
-        "force create mode": "0110",
-        "directory mask": "0770",
+        **share_mode_values(),
     }
-    # 文件系统侧默认拒绝：root:root，目录 2770、文件 0770
-    try:
-        os.chown(path, 0, 0)
-        os.chmod(path, 0o2770)
-    except OSError as exc:
-        raise NasError(f"无法设置 {path} 的属主/权限: {exc.strerror or exc}") from None
+    # 文件系统侧默认拒绝：root:root，目录 2770、文件 0660。
+    # 「保留现有权限」时不碰已有目录的属主/权限。
+    if not getattr(args, "preserve_permissions", False):
+        try:
+            os.chown(path, 0, 0)
+            os.chmod(path, 0o2770)
+        except OSError as exc:
+            raise NasError(f"无法设置 {path} 的属主/权限: {exc.strerror or exc}") from None
 
     hide = getattr(args, "hide_visibility", None)
     if hide and not acl_user_names(path):
@@ -959,11 +959,23 @@ def cmd_share_edit(args) -> None:
         target = new_name
 
     if args.path:
+        old_path = block.params().get("path", "")
         new_path = check_path(args.path, create=args.create_dir)
         ensure_share_path_unlocked(new_path)
-        if args.create_dir and not new_path.exists():
+        existed = new_path.exists()
+        path_changed = str(new_path) != old_path
+        if args.create_dir and not existed:
             new_path.mkdir(mode=0o770)
             os.chown(new_path, 0, 0)
+            os.chmod(new_path, 0o2770)
+        elif existed and path_changed and not getattr(
+                args, "preserve_permissions", False):
+            try:
+                os.chown(new_path, 0, 0)
+                os.chmod(new_path, 0o2770)
+            except OSError as exc:
+                raise NasError(
+                    f"无法设置 {new_path} 的属主/权限: {exc.strerror or exc}") from None
         values["path"] = str(new_path)
     if args.comment is not None:
         values["comment"] = args.comment
@@ -971,8 +983,10 @@ def cmd_share_edit(args) -> None:
         values["read only"] = "yes" if args.read_only else "no"
     if args.browseable is not None:
         values["browseable"] = "yes" if args.browseable else "no"
-    if args.guest is not None:
-        values["guest ok"] = "yes" if args.guest else "no"
+
+    # 旧配置里的 guest ok 一并清除；不再提供来宾开关
+    if "guest ok" in block.params():
+        values["guest ok"] = None
 
     hide = getattr(args, "hide_visibility", None)
     if not values and target == args.name and hide is None:
@@ -1056,12 +1070,27 @@ def cmd_share_rm(args) -> None:
 
 
 def share_mode_values() -> dict[str, str | None]:
+    # 数据文件默认 0660，不带执行位；只有 fix-exec 明确命中的 exe/bat/cmd 才加 x。
+    # Windows 直接运行 exe 由 acl allow execute always 兜底，不再把 x 位扩散到所有文件。
     return {
         "inherit owner": "windows and unix",
-        "create mask": "0770",
-        "force create mode": "0110",
+        "create mask": "0660",
+        "force create mode": None,
         "directory mask": "0770",
+        "acl allow execute always": "yes",
     }
+
+
+def ensure_no_guest_shares() -> None:
+    """删除所有共享的 guest ok 设置，来宾访问统一回落到默认 no。"""
+    conf = SmbConf(SMB_CONF).load()
+    changed = False
+    for block in conf.shares():
+        if "guest ok" in block.params():
+            conf.upsert(block.name, {"guest ok": None})
+            changed = True
+    if changed:
+        conf.save()
 
 
 def ensure_smb_coherence() -> None:
@@ -1193,14 +1222,14 @@ def _walk_same_dev(target: Path):
 
 
 def apply_owner_mode(target: Path, recursive: bool) -> int:
-    """root:root，目录 2770、文件 0770；不跨越子数据集。"""
+    """root:root，目录 2770、文件 0660；不跨越子数据集。"""
     changed = 0
 
     def one(item: Path, is_dir: bool) -> None:
         nonlocal changed
         try:
             os.chown(item, 0, 0)
-            os.chmod(item, 0o2770 if is_dir else 0o770)
+            os.chmod(item, 0o2770 if is_dir else 0o660)
             changed += 1
         except OSError as exc:
             raise NasError(f"无法修改 {item}: {exc.strerror or exc}") from None
@@ -1311,7 +1340,7 @@ def cmd_acl_reset(args) -> None:
     else:
         print(f"已重置 {summary}")
     if args.reset_base:
-        print(f"属主/基础权限已重置为 root:root，目录 2770 / 文件 0770（{changed} 个条目）。")
+        print(f"属主/基础权限已重置为 root:root，目录 2770 / 文件 0660（{changed} 个条目）。")
     print_acl(target)
     if revoke:
         keep = set(getattr(args, "keep_visible", None) or [])
@@ -1573,11 +1602,42 @@ ISCSI_IQN_RE = re.compile(
     r"|eui\.[0-9A-Fa-f]{16}|naa\.[0-9A-Fa-f]{16})$"
 )
 BACKSTORE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+CHAP_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+# targetcli 用空格分词；密码不允许空白/引号，避免进入交互脚本后改变命令结构
+CHAP_PASSWORD_RE = re.compile(r"^[A-Za-z0-9._~!@%^*+\-]{8,64}$")
 ZFS_SIZE_RE = re.compile(r"^[0-9]+(\.[0-9]+)?[KMGTP]?$", re.IGNORECASE)
 
 
 def targetcli(*args, check: bool = True, timeout: int = 60):
     return run(["targetcli", *args], check=check, timeout=timeout)
+
+
+def check_chap(user: str, password: str) -> tuple[str, str]:
+    user = (user or "").strip()
+    password = password or ""
+    if not CHAP_USER_RE.fullmatch(user):
+        raise NasError("CHAP 用户名只能包含字母、数字、点、下划线、短横线，且以字母或数字开头")
+    if not CHAP_PASSWORD_RE.fullmatch(password):
+        raise NasError("CHAP 密码需 8-64 位，只能包含字母、数字和 ._~!@%^*+-，不能有空格")
+    return user, password
+
+
+def targetcli_auth(target: str, initiator: str, user: str,
+                   password: str, timeout: int = 60) -> None:
+    """通过 targetcli 交互模式设置 CHAP，避免密码出现在进程参数里。"""
+    user, password = check_chap(user, password)
+    script = "\n".join([
+        f"/iscsi/{target}/tpg1/acls/{initiator} set auth "
+        f"userid={user} password={password}",
+        "exit",
+    ]) + "\n"
+    proc = run(["targetcli"], input=script, timeout=timeout)
+    output = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode != 0 or re.search(
+            r"(?im)(?:^|\n)\s*(?:/>\s*)?(error|traceback|no such path|cannot)\b",
+            output):
+        detail = output.strip()[:400] or f"targetcli 退出码 {proc.returncode}"
+        raise NasError(f"设置 CHAP 失败: {detail}")
 
 
 def iscsi_config() -> dict:
@@ -1921,8 +1981,7 @@ def cmd_iscsi_create(args) -> None:
     if any(t["iqn"] == iqn for t in iscsi_targets()) or \
             any(t.get("wwn") == iqn for t in desired_targets):
         raise NasError(f"target 已存在: {iqn}")
-    if not args.chap_user or len(args.chap_password or "") < 8:
-        raise NasError("CHAP 用户名不能为空，密码至少 8 位")
+    chap_user, chap_password = check_chap(args.chap_user, args.chap_password)
 
     run(["systemctl", "enable", "--now", "rtslib-fb-targetctl"], check=True)
     targetcli("/backstores/block", "create", f"name={name}", f"dev={dev}")
@@ -1933,8 +1992,7 @@ def cmd_iscsi_create(args) -> None:
               "demo_mode_write_protect=0", "cache_dynamic_acls=0")
     targetcli(f"/iscsi/{iqn}/tpg1/portals", "create", "0.0.0.0", "3260", check=False)
     targetcli(f"/iscsi/{iqn}/tpg1/acls", "create", initiator)
-    targetcli(f"/iscsi/{iqn}/tpg1/acls/{initiator}", "set", "auth",
-              f"userid={args.chap_user}", f"password={args.chap_password}")
+    targetcli_auth(iqn, initiator, chap_user, chap_password)
     iscsi_save()
     print(f"已创建 iSCSI 磁盘 {iqn}")
     print(f"backstore {name} -> {dev}")
@@ -1947,13 +2005,11 @@ def cmd_iscsi_acl(args) -> None:
         raise NasError(f"target 不存在: {args.target}")
     if not ISCSI_IQN_RE.fullmatch(args.initiator):
         raise NasError("initiator IQN 格式不正确")
-    if not args.chap_user or len(args.chap_password or "") < 8:
-        raise NasError("CHAP 用户名不能为空，密码至少 8 位")
+    chap_user, chap_password = check_chap(args.chap_user, args.chap_password)
     existing = {a.get("node_wwn") for a in target["acls"]}
     if args.initiator not in existing:
         targetcli(f"/iscsi/{args.target}/tpg1/acls", "create", args.initiator)
-    targetcli(f"/iscsi/{args.target}/tpg1/acls/{args.initiator}", "set", "auth",
-              f"userid={args.chap_user}", f"password={args.chap_password}")
+    targetcli_auth(args.target, args.initiator, chap_user, chap_password)
     iscsi_save()
     print(f"已授权 {args.initiator} 访问 {args.target}")
 
@@ -3014,7 +3070,7 @@ def disk_list() -> list[dict]:
     if not shutil.which("lsblk"):
         return []
     proc = run(["lsblk", "-J", "-b", "-d",
-                "-o", "NAME,KNAME,PATH,TYPE,SIZE,MODEL,ROTA,TRAN"],
+                "-o", "NAME,KNAME,PATH,TYPE,SIZE,MODEL,ROTA,TRAN,SERIAL,WWN"],
                check=False)
     if proc.returncode != 0:
         return []
@@ -3046,6 +3102,8 @@ def disk_list() -> list[dict]:
             "model": str(item.get("model") or "").strip(),
             "rota": rotational,
             "tran": str(item.get("tran") or "").strip(),
+            "serial": str(item.get("serial") or "").strip(),
+            "wwn": str(item.get("wwn") or "").strip(),
         })
     return sorted(rows, key=lambda row: row["name"])
 
@@ -3187,6 +3245,8 @@ def disk_detail_lines(disk: dict) -> list[str]:
         + (f" · {disk['tran']}" if disk["tran"] else ""),
         f"型号 {disk['model'] or '未知'}",
     ]
+    if disk.get("serial"):
+        lines.append(f"序列号 {disk['serial']}")
     if pool:
         lines.append(f"ZFS 池 {pool}")
     else:
@@ -3224,11 +3284,10 @@ def load_hdd_sleep() -> dict[str, dict]:
         return {}
     if not isinstance(data, dict):
         return {}
-    result = {}
-    for key, value in data.items():
-        if isinstance(value, dict):
-            result[str(value.get("name") or key)] = value
-    return result
+    # 保留文件里的稳定键（serial:/wwn:/name:）；旧版本按盘名存的键也能通过
+    # hdd_lookup() 的 name/path 别名命中，不要在这里改键。
+    return {str(key): value for key, value in data.items()
+            if isinstance(value, dict)}
 
 
 def save_hdd_sleep(data: dict[str, dict]) -> None:
@@ -3240,7 +3299,35 @@ def save_hdd_sleep(data: dict[str, dict]) -> None:
 
 
 def hdd_sleep_key(disk: dict) -> str:
-    return disk.get("name") or disk.get("path")
+    """稳定磁盘标识：优先序列号，其次 WWN，最后才退回内核盘名。"""
+    serial = str(disk.get("serial") or "").strip()
+    if serial:
+        return f"serial:{serial}"
+    wwn = str(disk.get("wwn") or "").strip().lower()
+    if wwn:
+        return f"wwn:{wwn}"
+    return f"name:{disk.get('name') or disk.get('path') or 'unknown'}"
+
+
+def hdd_keys(disk: dict) -> list[str]:
+    """新稳定键 + 旧版本使用的盘名/路径，用于兼容已有配置。"""
+    keys = [hdd_sleep_key(disk)]
+    for item in (disk.get("name"), disk.get("path")):
+        if item and item not in keys:
+            keys.append(item)
+    return keys
+
+
+def hdd_lookup(mapping: dict, disk: dict) -> tuple[str, dict]:
+    for key in hdd_keys(disk):
+        if key in mapping:
+            return key, mapping[key]
+    return hdd_sleep_key(disk), {}
+
+
+def hdd_pop(mapping: dict, disk: dict) -> None:
+    for key in hdd_keys(disk):
+        mapping.pop(key, None)
 
 
 def hdd_sleep_value(minutes: int) -> str:
@@ -3284,10 +3371,8 @@ def load_hdd_status() -> dict[str, dict]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {
-        str(v.get("name") or k): v
-        for k, v in data.items() if isinstance(v, dict)
-    }
+    return {str(key): value for key, value in data.items()
+            if isinstance(value, dict)}
 
 
 def save_hdd_status(data: dict[str, dict]) -> None:
@@ -3305,10 +3390,8 @@ def load_hdd_alerts() -> dict[str, dict]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {
-        str(v.get("name") or k): v
-        for k, v in data.items() if isinstance(v, dict)
-    }
+    return {str(key): value for key, value in data.items()
+            if isinstance(value, dict)}
 
 
 def save_hdd_alerts(data: dict[str, dict]) -> None:
@@ -3434,9 +3517,10 @@ def notify_hdd_event(disk: dict, event: str, minutes: int, note: str = "") -> No
 def disable_hdd_sleep(disk: dict, reason: str, minutes: int, wakes: int) -> None:
     key = hdd_sleep_key(disk)
     settings = load_hdd_sleep()
-    settings.pop(key, None)
+    hdd_pop(settings, disk)
     save_hdd_sleep(settings)
     alerts = load_hdd_alerts()
+    hdd_pop(alerts, disk)
     alerts[key] = {
         "name": disk["name"], "path": disk["path"], "model": disk["model"],
         "time": time.time(), "reason": reason,
@@ -3503,7 +3587,8 @@ def hdd_monitor() -> int:
             except NasError as exc:
                 print(f"{disk['name']} 状态检查失败: {exc}", flush=True)
                 code = "unknown"
-            old = previous.get(key, {})
+            old = (previous.get(key) or previous.get(disk["name"])
+                   or previous.get(disk["path"]) or {})
             history = list(old.get("history") or [])[-50:]
             old_power = old.get("power")
             event = None
@@ -3519,7 +3604,7 @@ def hdd_monitor() -> int:
                 history.append({"time": now, "event": event})
                 history = history[-50:]
 
-            value = settings.get(key, {})
+            _, value = hdd_lookup(settings, disk)
             try:
                 minutes = int(value.get("minutes", 0) or 0)
             except (TypeError, ValueError):
@@ -3550,7 +3635,7 @@ def hdd_monitor() -> int:
                     reason = f"2 天内被唤醒 {wakes} 次"
                 if reason:
                     disable_hdd_sleep(disk, reason, minutes, wakes)
-                    settings.pop(key, None)
+                    hdd_pop(settings, disk)
                     wake_note = f"{reason}，已取消休眠并保持常转"
             if event and minutes > 0:
                 event_disk = dict(disk)
@@ -3588,13 +3673,18 @@ def apply_hdd_sleep_settings() -> None:
     if not settings and not alerts:
         return
     disks = disk_list()
-    by_name = {disk["name"]: disk for disk in disks}
+    by_key: dict[str, dict] = {}
+    for disk in disks:
+        for key in hdd_keys(disk):
+            by_key[key] = disk
+        if disk.get("name"):
+            by_key[disk["name"]] = disk
     for key, value in alerts.items():
-        disk = by_name.get(key) or by_name.get(str(value.get("name") or ""))
+        disk = by_key.get(key) or by_key.get(str(value.get("name") or ""))
         if disk is not None:
             run(["hdparm", "-S", "0", disk["path"]], check=False, timeout=20)
     for key, value in settings.items():
-        disk = by_name.get(key) or by_name.get(str(value.get("name") or ""))
+        disk = by_key.get(key) or by_key.get(str(value.get("name") or ""))
         if disk is None:
             continue
         try:
@@ -4809,9 +4899,14 @@ def ui_share_add() -> None:
     read_only = ask_confirm("只读？", False)
     if read_only is None:
         return
-    guest = ask_confirm("允许来宾？", False)
-    if guest is None:
-        return
+
+    preserve_permissions = False
+    if Path(path).exists():
+        answer = ask_confirm(
+            "保留现有属主/权限（不执行 chown/chmod，沿用目录原权限）？", True)
+        if answer is None:
+            return
+        preserve_permissions = answer
 
     mode = select_one("可见性", [
         ("所有人可见", "all"),
@@ -4837,20 +4932,21 @@ def ui_share_add() -> None:
         create_dir = answer
 
     flags = "只读" if read_only else "读写"
-    if guest:
-        flags += " 来宾"
     if hidden:
         flags += " 对所有人隐藏"
     elif hide_vis:
         flags += " 仅授权用户可见"
+    if preserve_permissions:
+        flags += " 保留现有权限"
     if not ask_confirm(f"确认写入：{name} -> {path}（{flags}）？", True):
         print("已取消")
         return
 
     cmd_share_add(NS(
         name=name, path=path, comment=comment or None, read_only=read_only,
-        hidden=hidden, guest=guest, create_dir=create_dir,
+        hidden=hidden, create_dir=create_dir,
         hide_visibility=hide_vis, extra_visible=extra_visible,
+        preserve_permissions=preserve_permissions,
     ))
 
 
@@ -4867,7 +4963,6 @@ def ui_share_edit(block: Block | None = None) -> None:
         "comment": params.get("comment", ""),
         "read_only": params.get("read only", "yes").lower() in {"yes", "true", "1", "on"},
         "browseable": params.get("browseable", "yes").lower() not in {"no", "false", "0", "off"},
-        "guest": params.get("guest ok", "no").lower() in {"yes", "true", "1", "on"},
         "hide": params.get("access based share enum", "no").lower() in {"yes", "true", "1", "on"},
         "extras": load_visibility().get(block.name, []),
     }
@@ -4887,7 +4982,6 @@ def ui_share_edit(block: Block | None = None) -> None:
             (f"路径      {state['path']}", "path"),
             (f"说明      {state['comment'] or '-'}", "comment"),
             (f"只读      {'是' if state['read_only'] else '否'}", "read_only"),
-            (f"允许来宾  {'是' if state['guest'] else '否'}", "guest"),
             (f"可见性    {vis_label}", "visible"),
             ("保存并返回", "save"),
             ("取消", "cancel"),
@@ -4909,8 +5003,6 @@ def ui_share_edit(block: Block | None = None) -> None:
                 state["comment"] = raw
         elif choice == "read_only":
             state["read_only"] = not state["read_only"]
-        elif choice == "guest":
-            state["guest"] = not state["guest"]
         elif choice == "visible":
             mode = select_one("可见性", [
                 ("所有人可见", "all"),
@@ -4954,12 +5046,22 @@ def ui_share_edit(block: Block | None = None) -> None:
             return
         create_dir = answer
 
+    preserve_permissions = False
+    if (state["path"] and state["path"] != block.params().get("path", "")
+            and Path(state["path"]).exists()):
+        answer = ask_confirm(
+            "保留该路径现有属主/权限（不执行 chown/chmod）？", True)
+        if answer is None:
+            return
+        preserve_permissions = answer
 
     print(f"\n名称 {state['name']}")
     print(f"路径 {state['path']}")
     print(f"说明 {state['comment'] or '-'}")
-    print(f"只读 {'是' if state['read_only'] else '否'} | 来宾 {'是' if state['guest'] else '否'}")
+    print(f"只读 {'是' if state['read_only'] else '否'}")
     print(f"可见性 {vis_label}")
+    if preserve_permissions:
+        print("权限 保留现有属主/权限")
     if not ask_confirm("保存修改？", True):
         print("已取消")
         return
@@ -4972,9 +5074,9 @@ def ui_share_edit(block: Block | None = None) -> None:
         create_dir=create_dir,
         read_only=state["read_only"],
         browseable=state["browseable"],
-        guest=state["guest"],
         hide_visibility=state["hide"],
         extra_visible=state["extras"] if state["hide"] else [],
+        preserve_permissions=preserve_permissions,
     ))
 
 def ui_share_rm(block: Block | None = None) -> None:
@@ -5106,7 +5208,7 @@ def ui_acl_reset(block: Block | None = None) -> None:
     recursive = ask_confirm("递归应用到现有文件？", True)
     if recursive is None:
         return
-    reset_base = ask_confirm("同时重置属主为 root、目录 2770 / 文件 0770？", True)
+    reset_base = ask_confirm("同时重置属主为 root、目录 2770 / 文件 0660？", True)
     if reset_base is None:
         return
     if not ask_confirm("确认执行？", True):
@@ -5140,8 +5242,7 @@ def share_detail_lines(block: Block) -> list[str]:
         lines.append(f"说明 {params['comment']}")
 
     read_only = params.get("read only", "yes").lower() in {"yes", "true", "1", "on"}
-    guest = params.get("guest ok", "no").lower() in {"yes", "true", "1", "on"}
-    lines.append(f"只读 {'是' if read_only else '否'} | 来宾 {'是' if guest else '否'}")
+    lines.append(f"只读 {'是' if read_only else '否'}")
 
 
     browseable = params.get("browseable", "yes").lower() not in {"no", "false", "0", "off"}
@@ -6196,11 +6297,10 @@ def ui_disk_menu() -> None:
 def _hdd_sleep_label(disk: dict, settings: dict[str, dict],
                      pool_map: dict[str, str], status: dict[str, dict],
                      alerts: dict[str, dict]) -> str:
-    key = hdd_sleep_key(disk)
-    value = settings.get(key, {})
+    _, value = hdd_lookup(settings, disk)
     minutes = value.get("minutes")
     timeout = f"{minutes} 分钟" if minutes else "关闭"
-    cached = status.get(key, {})
+    _, cached = hdd_lookup(status, disk)
     state = cached.get("state") or hdd_power_state(disk["path"])
     changed = cached.get("since")
     change_text = ""
@@ -6211,7 +6311,7 @@ def _hdd_sleep_label(disk: dict, settings: dict[str, dict],
         except (TypeError, ValueError, OSError):
             pass
     pool = pool_map.get(disk["path"], "") or "未使用"
-    alert_text = "  [异常唤醒-已取消]" if key in alerts else ""
+    alert_text = "  [异常唤醒-已取消]" if hdd_lookup(alerts, disk)[1] else ""
     return (
         f"{disk['name']:<7} [{pool}] {_size_text(disk['size']):>7}  "
         f"休眠 {timeout:<7} 当前 {state}{change_text}{alert_text}"
@@ -6219,8 +6319,8 @@ def _hdd_sleep_label(disk: dict, settings: dict[str, dict],
 
 
 def hdd_history_lines(disk: dict) -> list[str]:
-    key = hdd_sleep_key(disk)
-    history = (load_hdd_status().get(key, {}) or {}).get("history") or []
+    _, cached = hdd_lookup(load_hdd_status(), disk)
+    history = (cached or {}).get("history") or []
     lines = [f"最近 {len(history[-50:])} 条记录（最多 50 条）", ""]
     if not history:
         lines.append("暂无唤醒/休眠记录。")
@@ -6242,10 +6342,10 @@ def ui_hdd_sleep_detail(disk: dict) -> None:
         settings = load_hdd_sleep()
         alerts = load_hdd_alerts()
         key = hdd_sleep_key(disk)
-        value = settings.get(key, {})
+        _, value = hdd_lookup(settings, disk)
         minutes = value.get("minutes")
-        alert = alerts.get(key)
-        cached = load_hdd_status().get(key) or {}
+        alert = hdd_lookup(alerts, disk)[1]
+        _, cached = hdd_lookup(load_hdd_status(), disk)
         changed = cached.get("since")
         if changed:
             try:
@@ -6258,6 +6358,7 @@ def ui_hdd_sleep_detail(disk: dict) -> None:
         info = [
             f"设备 {disk['path']}",
             f"型号 {disk['model'] or '未知'}",
+            f"序列号 {disk.get('serial') or '-'}",
             f"当前状态 {cached.get('state') or hdd_power_state(disk['path'])}",
             f"空闲休眠 {'关闭' if not minutes else str(minutes) + ' 分钟'}",
             f"上次状态变化 {changed_text}",
@@ -6302,11 +6403,14 @@ def ui_hdd_sleep_detail(disk: dict) -> None:
                 print((proc.stderr or proc.stdout).strip()[:400])
             else:
                 print((proc.stdout or proc.stderr).strip())
-                alerts.pop(key, None)
+                hdd_pop(alerts, disk)
                 save_hdd_alerts(alerts)
+                hdd_pop(settings, disk)
                 settings[key] = {
                     "minutes": choice,
                     "name": disk["name"],
+                    "path": disk["path"],
+                    "serial": disk.get("serial") or "",
                     "model": disk["model"],
                     "armed_at": time.time(),
                 }
@@ -6325,9 +6429,9 @@ def ui_hdd_sleep_detail(disk: dict) -> None:
             if proc.returncode != 0:
                 print((proc.stderr or proc.stdout).strip()[:400])
             else:
-                settings.pop(key, None)
+                hdd_pop(settings, disk)
                 save_hdd_sleep(settings)
-                alerts.pop(key, None)
+                hdd_pop(alerts, disk)
                 save_hdd_alerts(alerts)
                 sync_hdd_monitor_service()
                 print(f"已取消 {disk['path']} 的休眠设置")
@@ -6336,7 +6440,7 @@ def ui_hdd_sleep_detail(disk: dict) -> None:
             print("\n".join(hdd_history_lines(disk)))
             pause()
         elif action == "clear_alert":
-            alerts.pop(key, None)
+            hdd_pop(alerts, disk)
             save_hdd_alerts(alerts)
             print("已清除异常提示；该盘当前保持常转。")
             pause()
@@ -6688,6 +6792,10 @@ def cmd_system_integrate(args) -> None:
     if missing:
         raise NasError("还有依赖未安装: " + "、".join(d["name"] for d in missing))
 
+    # 升级后统一收敛共享策略：去掉 guest，应用新的文件/执行位规则
+    ensure_no_guest_shares()
+    ensure_share_exec_defaults()
+
     noauto = 0
     if zfs_available():
         for row in zfs_encrypted_datasets():
@@ -6927,10 +7035,9 @@ def main_info_lines() -> list[str]:
                     settings = load_hdd_sleep()
                     unset = []
                     for disk in hdds:
-                        key = hdd_sleep_key(disk)
-                        if key in alerts:
+                        if hdd_lookup(alerts, disk)[1]:
                             continue
-                        value = settings.get(key, {})
+                        _, value = hdd_lookup(settings, disk)
                         try:
                             minutes = int(value.get("minutes", 0) or 0)
                         except (TypeError, ValueError):

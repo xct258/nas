@@ -2,6 +2,8 @@
 
 一个单文件、纯交互式的 Samba 管理工具。只依赖 Python 3 标准库，不需要 Web 服务、数据库或后台进程。
 
+当前版本：**9.11**。
+
 ```
 /usr/local/bin/nas
 /usr/local/share/doc/nas/README.md
@@ -11,7 +13,7 @@
 
 | 模块 | 内容 |
 |---|---|
-| 共享 | 新建、编辑（名称/路径/说明/只读/可见/来宾/可见用户）、删除、表格详情 |
+| 共享 | 新建、编辑（名称/路径/说明/只读/可见/可见用户/保留现有权限）、删除、表格详情 |
 | 权限 | 查看、设置（用户/组 rwx）、重置（多选收回 + 可选重置属主/基础权限） |
 | 用户 | 查看、添加、重置密码、启用/禁用、删除（可同时删除 Linux 用户） |
 | iSCSI | 新建/删除 iSCSI 磁盘、ZFS zvol、initiator ACL、CHAP、Portal |
@@ -224,56 +226,41 @@ SMB 管理 → 用户管理 提供：
 ```
 属主/属组   root:root
 目录        2770（rwxrws---，setgid）
-文件        0770（rwxrwx---，默认）
+文件        0660（rw-rw----，默认，不带执行位）
 其他人      ---
 ```
 
 `smb.conf` 中对应写入：
 
 ```ini
-inherit owner     = windows and unix
-create mask       = 0770
-force create mode = 0110
-directory mask    = 0770
+inherit owner            = windows and unix
+create mask              = 0660
+directory mask           = 0770
+acl allow execute always = yes
 ```
 
 - `inherit owner`：通过 SMB 新建的文件属主继承目录 → root
 - `setgid`（2770 的那一位）：新建内容属组继承目录 → root
 - 访问权只来自 POSIX ACL，没列出的用户没有任何权限
 - 目录会自动写默认 ACL，新建内容继承同样的权限
+- 普通数据文件默认不带执行位，避免共享里所有文件都是可执行的
+- 新建共享时如果路径已存在，默认询问「保留现有属主/权限」；选择保留时不会执行 `chown/chmod`
 
 ### Windows 可执行文件
 
-所有共享默认允许执行，新建文件自动带 `x`，Windows 可以直接运行 `.exe`。
-
-配置固定为：
+为了让 Windows 仍能直接运行 `.exe`，共享使用 Samba 的：
 
 ```ini
-create mask       = 0770
-force create mode = 0110
-directory mask    = 0770
+acl allow execute always = yes
 ```
 
-原因：
+它只放宽 SMB 的“open for execute”检查，**不会修改 Unix 文件的 `x` 位**。
 
-- Windows 客户端创建文件通常请求 `0666`
-- `create mask` 只是掩码，不会主动加执行位
-- 必须靠 `force create mode` 把 `x` 加回来
-
-已有共享在「系统集成」时会统一更新为这套配置。
-
-已有文件不受新配置影响，需要执行一次：
-
-```text
-共享详情 → 修复已有可执行文件权限
-```
-
-脚本会给 `.exe/.com/.bat/.cmd/.msi/.scr/.ps1/.vbs` 补执行权限，并保留现有 ACL。
-
-注意：
-
-- 新建的所有普通文件都会带执行位，这是为了兼容 Windows 程序
-- 不需要单独的开关
+- 新建普通文件是 `0660`，不再自动带 `x`
+- Windows 运行 `.exe/.bat/.cmd` 不依赖文件 `x` 位
+- 如果还需要在 Unix 侧直接执行，使用「修复已有可执行文件权限」给 `.exe/.com/.bat/.cmd/.msi/.scr/.ps1/.vbs` 补 `x`
+- 已有文件不受新配置影响；需要收紧时可用「重置权限」或手动处理
+- 「系统集成 / 一键配置」会把已有共享统一更新为这套配置
 
 ### 查看权限
 
@@ -317,7 +304,7 @@ setfacl -R -d -m u:alice:rwx /mnt/share
 - 访问 ACL 和默认 ACL 一起删除
 - 跳过符号链接，不会因为悬空链接报错
 - 不跨子数据集（`find -xdev`）
-- 如果勾选重置基础权限：属主改 root、目录 2770、文件 0770，并写回 `inherit owner` 等参数
+- 如果勾选重置基础权限：属主改 root、目录 2770、文件 0660，并写回 `inherit owner` 等参数
 - 收回后如果还希望该用户"看得见但没权限"，在询问时选中它，会把共享 ACL 降为 `READ` 并保留
 - 文件系统 ACL 变化后，共享 ACL 会自动同步：新授权的用户从 `READ` 升到 `FULL`，被收回的用户从共享 ACL 移除
 
@@ -345,8 +332,11 @@ targetcli /iscsi/<target IQN>/tpg1/luns create /backstores/block/<名称>
 targetcli /iscsi/<target IQN>/tpg1 set attribute \
     authentication=1 generate_node_acls=0 demo_mode_write_protect=0
 targetcli /iscsi/<target IQN>/tpg1/acls create <initiator IQN>
-targetcli /iscsi/<target IQN>/tpg1/acls/<initiator IQN> set auth \
-    userid=<用户> password=<密码>
+# 密码通过 stdin 下发给 targetcli，不出现在进程参数里
+targetcli <<'EOF'
+/iscsi/<target IQN>/tpg1/acls/<initiator IQN> set auth userid=<用户> password=<密码>
+exit
+EOF
 targetcli saveconfig
 ```
 
@@ -393,7 +383,8 @@ iSCSI 管理菜单里直接提供：
 ### 注意
 
 - initiator IQN 必须是客户端真实的 IQN，写错会登录失败（`iscsiadm` 或 Windows 发起程序里可以看到）
-- CHAP 密码至少 8 位，创建后会显示一次
+- CHAP 用户名只能包含字母、数字、点、下划线、短横线，且以字母或数字开头
+- CHAP 密码 8–64 位，只允许字母、数字和 `._~!@%^*+-`，不能有空格；通过 stdin 传给 `targetcli`，不会出现在进程参数里，创建后会显示一次
 - iSCSI 磁盘是块设备，客户端第一次连接后需要自行分区/格式化；NAS 不挂载它
 - 同一个 zvol 不要同时被 NAS 本地挂载和 iSCSI 客户端使用
 - Portal 监听 `0.0.0.0:3260`，靠 initiator ACL + CHAP 控制访问；需要更严格时可在防火墙限制来源 IP
@@ -658,6 +649,16 @@ hdparm -S 0 /dev/sdX     # 取消
 /var/lib/nas/hdd-sleep.json
 ```
 
+键优先使用磁盘序列号，其次 WWN，最后才退回内核盘名：
+
+```text
+serial:W9ACS1VF
+wwn:0x5000c500be3e942e
+name:sdd
+```
+
+这样换盘、加盘或内核枚举顺序变化时，休眠设置不会落到错误的磁盘上。旧版本按 `sdd` 这类盘名保存的配置仍兼容读取。
+
 开机由 `nas-hdd-sleep.service` 在 ZFS 导入后、SMB/iSCSI 启动前重新应用。
 
 ### 休眠状态监控
@@ -670,7 +671,7 @@ hdparm -C /dev/sdX
 
 它不会执行 SMART 读取，也不会主动唤醒硬盘，只检查电源状态，并：
 
-- 把当前状态写到 `/var/lib/nas/hdd-status.json`
+- 把当前状态写到 `/var/lib/nas/hdd-status.json`（同样使用 `serial:` / `wwn:` / `name:` 稳定键）
 - 记录每块盘上一次状态变化时间
 - 保存每块盘最近 **50 条**唤醒/休眠事件
 - 状态从 `活动 -> 已休眠`、`已休眠 -> 活动` 时写 journal
