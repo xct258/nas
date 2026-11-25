@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.11"
+VERSION = "9.12"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 BACKUP_DIR = Path(os.environ.get("NAS_BACKUP_DIR", "/var/backups/nas"))
@@ -4417,8 +4417,6 @@ def _ui_choice(title, options, default=0, info=None):
                 return pos
             elif ch in (27, ord("q")):
                 return None
-        elif ch in ("k", "j"):
-            pos = (pos + (-1 if ch == "k" else 1)) % len(options)
         elif ch in ("\n", "\r"):
             return pos
         elif ch in ("q", "\x1b"):
@@ -4478,8 +4476,6 @@ def _ui_multi(title, options, initial=None, info=None) -> list:
         elif ch == " ":
             value = options[pos][1]
             chosen.symmetric_difference_update({value})
-        elif ch in ("k", "j"):
-            pos = (pos + (-1 if ch == "k" else 1)) % len(options)
         elif ch in ("\n", "\r"):
             return [v for _, v in options if v in chosen]
         elif ch in ("q", "\x1b"):
@@ -4626,17 +4622,17 @@ def pause() -> None:
 # ------------------------------------------------------------ 仪表盘
 UI_GROUPS = [
     ("共享与存储", [
-        ("SMB 管理", "smb_menu", "s"),
-        ("iSCSI 管理", "iscsi_menu", "i"),
-        ("ZFS 管理", "zfs_menu", "z"),
+        ("SMB 管理", "smb_menu"),
+        ("iSCSI 管理", "iscsi_menu"),
+        ("ZFS 管理", "zfs_menu"),
     ]),
     ("硬件", [
-        ("硬盘管理", "disk_menu", "d"),
+        ("硬盘管理", "disk_menu"),
     ]),
     ("系统", [
-        ("依赖检查 / 安装", "deps_menu", "e"),
-        ("系统集成 / 一键配置", "system_menu", "c"),
-        ("退出", "quit", "q"),
+        ("依赖检查 / 安装", "deps_menu"),
+        ("系统集成 / 一键配置", "system_menu"),
+        ("退出", "quit"),
     ]),
 ]
 
@@ -4657,8 +4653,8 @@ def _ui_rows() -> list:
     rows = []
     for group, items in UI_GROUPS:
         rows.append({"kind": "group", "label": group})
-        for label, key, hot in items:
-            rows.append({"kind": "item", "label": label, "key": key, "hot": hot})
+        for label, key in items:
+            rows.append({"kind": "item", "label": label, "key": key})
     return rows
 
 
@@ -4703,13 +4699,12 @@ def _ui_draw_dashboard(scr, rows, sel) -> None:
             continue
         selected = i == sel
         left = ("▸ " if selected else "  ") + row["label"]
-        right = f"[{row['hot']}]"
-        text = " " + _ui_pad(left, max(1, w - 8 - _ui_w(right))) + right + " "
+        text = " " + _ui_pad(left, max(1, w - 4)) + " "
         _ui_add(scr, y, 2, text, curses.A_REVERSE if selected else 0)
         y += 1
 
     _ui_add(scr, h - 1, 2,
-            " ↑/↓ 选择   Enter 执行   q 退出   快捷键见方括号 ", curses.A_DIM)
+            " ↑/↓ 选择   Enter 执行   q 退出 ", curses.A_DIM)
 
 
 def _ui_run_handler(scr, key) -> bool:
@@ -4749,17 +4744,11 @@ def _ui_dashboard(scr) -> None:
             continue
         if ch in ("q", "\x1b"):
             return
-        if ch in ("j", "k"):
-            sel = _ui_move(rows, sel, 1 if ch == "j" else -1)
-            continue
         if ch in ("\n", "\r"):
             if _ui_run_handler(scr, rows[sel]["key"]):
                 return
             continue
-        hot = {r["hot"]: r["key"] for r in rows if r["kind"] == "item"}
-        if ch in hot:
-            if _ui_run_handler(scr, hot[ch]):
-                return
+
 
 
 def interactive() -> int:
