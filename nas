@@ -53,13 +53,14 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.12"
+VERSION = "9.13"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 BACKUP_DIR = Path(os.environ.get("NAS_BACKUP_DIR", "/var/backups/nas"))
 STATE_DIR = Path(os.environ.get("NAS_STATE_DIR", "/var/lib/nas"))
 STATE_FILE = STATE_DIR / "visibility.json"
 LOCKED_SHARES_FILE = STATE_DIR / "locked-shares.json"
+LOCKED_SHARE_STATE_FILE = STATE_DIR / "locked-share-state.json"
 VETO_SHARES_FILE = STATE_DIR / "veto-shares.json"
 HIDE_SHARES_FILE = STATE_DIR / "hide-unreadable-shares.json"
 HDD_SLEEP_FILE = STATE_DIR / "hdd-sleep.json"
@@ -83,6 +84,7 @@ PUSH_TIMEOUT = 8
 HDD_SLEEP = os.environ.get("NAS_HDD_SLEEP") == "1"
 HDD_MONITOR = os.environ.get("NAS_HDD_MONITOR") == "1"
 ISCSI_DESIRED = STATE_DIR / "iscsi-desired.json"
+ISCSI_HEALTH_FILE = STATE_DIR / "iscsi-health.json"
 APT_DIR = Path(os.environ.get("NAS_APT_DIR", "/etc/apt"))
 GUARD_UNIT = Path("/etc/systemd/system/nas-lock-guard.service")
 INSTALL_PATH = Path(os.environ.get("NAS_INSTALL_PATH", "/usr/local/bin/nas"))
@@ -534,6 +536,25 @@ def save_locked_shares(data: dict[str, str]) -> None:
     os.replace(tmp, LOCKED_SHARES_FILE)
 
 
+def load_locked_share_state() -> dict[str, dict]:
+    """记录因加密数据集锁定而临时设置 available=no 的共享原值。"""
+    try:
+        data = json.loads(LOCKED_SHARE_STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+
+
+def save_locked_share_state(data: dict[str, dict]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = LOCKED_SHARE_STATE_FILE.with_name(LOCKED_SHARE_STATE_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, LOCKED_SHARE_STATE_FILE)
+
+
 def load_veto_shares() -> dict[str, list[str]]:
     """旧版 6.5 的 veto 状态，仅用于升级清理。"""
     try:
@@ -578,11 +599,13 @@ def save_hide_shares(data: dict[str, list[str]]) -> None:
 
 
 def apply_share_locks(*, reload: bool = True) -> list[tuple[str, str, bool]]:
-    """兼容清理旧版本设置；新版本不再对锁定数据集做 SMB 特殊处理。"""
-    state = load_locked_shares()
-    hide_state = load_hide_shares()
+    """锁定数据集上的 SMB 共享临时设为 available=no，解锁后按原值恢复。"""
+    locked_state = load_locked_share_state()
+    legacy_locked = load_locked_shares()
+    legacy_hidden = load_hide_shares()
     legacy_veto = load_veto_shares()
     if not SMB_CONF.exists():
+        save_locked_share_state({})
         save_locked_shares({})
         save_hide_shares({})
         save_veto_shares({})
@@ -590,24 +613,20 @@ def apply_share_locks(*, reload: bool = True) -> list[tuple[str, str, bool]]:
 
     conf = SmbConf(SMB_CONF).load()
     conf_changed = False
-    names: set[str] = set()
 
+    # 先清理 9.12 及更早版本留下的 available/hide/veto 状态
     for block in conf.shares():
-        names.add(block.name)
         params = block.params()
-
-        if block.name in state:
+        if block.name in legacy_locked:
             if params.get("available", "yes").lower() == "no":
                 conf.upsert(block.name, {"available": None})
                 conf_changed = True
-            state.pop(block.name, None)
-
-        if block.name in hide_state:
+            legacy_locked.pop(block.name, None)
+        if block.name in legacy_hidden:
             if params.get("hide unreadable", "").lower() in {"yes", "true", "1", "on"}:
                 conf.upsert(block.name, {"hide unreadable": None})
                 conf_changed = True
-            hide_state.pop(block.name, None)
-
+            legacy_hidden.pop(block.name, None)
         old_patterns = legacy_veto.get(block.name, [])
         if old_patterns:
             existing = params.get("veto files", "").split()
@@ -621,11 +640,42 @@ def apply_share_locks(*, reload: bool = True) -> list[tuple[str, str, bool]]:
                 conf_changed = True
             legacy_veto.pop(block.name, None)
 
+    # 再按当前加密数据集状态设置/恢复共享可用性
+    blocked = blocked_share_datasets()
+    names: set[str] = set()
+    for block in conf.shares():
+        names.add(block.name)
+        params = block.params()
+        path = params.get("path", "")
+        if share_path_blocked(path, blocked):
+            if block.name not in locked_state:
+                locked_state[block.name] = {"available": params.get("available")}
+            if params.get("available", "yes").lower() != "no":
+                conf.upsert(block.name, {"available": "no"})
+                conf_changed = True
+        elif block.name in locked_state:
+            original = locked_state.pop(block.name)
+            available = original.get("available")
+            current = params.get("available")
+            if available is None:
+                if current is not None:
+                    conf.upsert(block.name, {"available": None})
+                    conf_changed = True
+            elif str(current or "").lower() != str(available).lower():
+                conf.upsert(block.name, {"available": available})
+                conf_changed = True
+
+    for name in list(locked_state):
+        if name not in names:
+            locked_state.pop(name, None)
+
+    # 先落盘原值，再改 smb.conf；即使 reload/校验失败也不会丢失原始 available
+    save_locked_share_state(locked_state)
     if conf_changed:
         conf.save(reload=reload)
-    save_locked_shares({})
-    save_hide_shares({})
-    save_veto_shares({})
+    save_locked_shares(legacy_locked)
+    save_hide_shares(legacy_hidden)
+    save_veto_shares(legacy_veto)
     return []
 
 def set_immutable(path: str | Path | None, enabled: bool) -> bool:
@@ -743,8 +793,11 @@ def mount_datasets_for_shares() -> list[str]:
             for path in shares
         ):
             continue
-        if mount_dataset_safe(row["name"]):
-            mounted.append(row["name"])
+        try:
+            if mount_dataset_safe(row["name"]):
+                mounted.append(row["name"])
+        except NasError as exc:
+            print(f"挂载失败 {row['name']}: {exc}", file=sys.stderr)
     return mounted
 
 
@@ -1015,6 +1068,10 @@ def cmd_share_edit(args) -> None:
         if args.name in locked:
             locked[target] = locked.pop(args.name)
             save_locked_shares(locked)
+        locked_state = load_locked_share_state()
+        if args.name in locked_state:
+            locked_state[target] = locked_state.pop(args.name)
+            save_locked_share_state(locked_state)
         hidden = load_hide_shares()
         if args.name in hidden:
             hidden[target] = hidden.pop(args.name)
@@ -1054,6 +1111,10 @@ def cmd_share_rm(args) -> None:
     if block.name in locked:
         locked.pop(block.name, None)
         save_locked_shares(locked)
+    locked_state = load_locked_share_state()
+    if block.name in locked_state:
+        locked_state.pop(block.name, None)
+        save_locked_share_state(locked_state)
     hidden = load_hide_shares()
     if block.name in hidden:
         hidden.pop(block.name, None)
@@ -1686,6 +1747,18 @@ def iscsi_desired_config() -> dict:
     return active
 
 
+def load_iscsi_health() -> dict:
+    try:
+        data = json.loads(ISCSI_HEALTH_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_iscsi_health(data: dict) -> None:
+    _write_json_file(ISCSI_HEALTH_FILE, data)
+
+
 def _merge_target_list(active_targets: list[dict], desired_targets: list[dict]) -> list[dict]:
     """targetcli saveconfig 以内核为准；内核偶尔会丢 node_acls，用期望配置补回。"""
     merged = list(active_targets)
@@ -1762,13 +1835,104 @@ def _dataset_in(dataset: str, names: set[str]) -> bool:
     return any(dataset == name or dataset.startswith(name + "/") for name in names)
 
 
+def _iscsi_state(config: dict) -> tuple[set[str], dict[str, set[str]]]:
+    stores = {str(s.get("name", "")) for s in config.get("storage_objects", [])}
+    targets: dict[str, set[str]] = {}
+    for target in config.get("targets", []):
+        luns: set[str] = set()
+        for tpg in target.get("tpgs") or []:
+            for lun in tpg.get("luns") or []:
+                name = str(lun.get("storage_object", "")).rsplit("/", 1)[-1]
+                if name:
+                    luns.add(name)
+        targets[str(target.get("wwn", ""))] = luns
+    return stores, targets
+
+
+def _targetcli_names(path: str) -> tuple[set[str] | None, str]:
+    proc = run(["targetcli", path, "ls"], check=False)
+    text = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode != 0:
+        return None, text.strip()[:200]
+    skip = {
+        "iscsi", "block", "fileio", "pscsi", "ramdisk",
+        "backstores", "targets", "tpgs", "luns", "acls", "portals", "sessions",
+    }
+    names: set[str] = set()
+    for line in text.splitlines():
+        # 只取根对象下面第一层的子对象；更深层的 tpg/alua/portal 不算
+        match = re.match(r"^ {2}o-\s+(\S+)", line)
+        if not match:
+            continue
+        name = match.group(1).rstrip(",")
+        if name not in skip:
+            names.add(name)
+    return names, ""
+
+
+def iscsi_kernel_problems(expected: dict) -> list[str]:
+    """核对内核里实际存在的 backstore/target，能发现多余对象和 restore 失败。"""
+    stores, targets = _iscsi_state(expected)
+    have_stores, err_stores = _targetcli_names("/backstores/block")
+    have_targets, err_targets = _targetcli_names("/iscsi")
+    problems: list[str] = []
+    if have_stores is None:
+        problems.append(f"targetcli /backstores/block ls 失败: {err_stores}")
+    else:
+        if stores - have_stores:
+            problems.append("内核缺少 backstore: " + "、".join(sorted(stores - have_stores)))
+        if have_stores - stores:
+            problems.append("内核多出 backstore: " + "、".join(sorted(have_stores - stores)))
+    if have_targets is None:
+        problems.append(f"targetcli /iscsi ls 失败: {err_targets}")
+    else:
+        if targets.keys() - have_targets:
+            problems.append("内核缺少 target: " + "、".join(sorted(targets.keys() - have_targets)))
+        if have_targets - targets.keys():
+            problems.append("内核多出 target: " + "、".join(sorted(have_targets - targets.keys())))
+    return problems
+
+
+def iscsi_verify_problems(expected: dict, actual: dict | None = None) -> list[str]:
+    """核对 targetctl restore 后的实际配置是否与期望一致。"""
+    actual = iscsi_config() if actual is None else actual
+    want_stores, want_targets = _iscsi_state(expected)
+    have_stores, have_targets = _iscsi_state(actual)
+    problems: list[str] = []
+    if want_stores != have_stores:
+        missing = sorted(want_stores - have_stores)
+        extra = sorted(have_stores - want_stores)
+        if missing:
+            problems.append("缺少 backstore: " + "、".join(missing))
+        if extra:
+            problems.append("多出 backstore: " + "、".join(extra))
+    for wwn, luns in want_targets.items():
+        if wwn not in have_targets:
+            problems.append(f"缺少 target: {wwn}")
+            continue
+        if luns != have_targets[wwn]:
+            missing = sorted(luns - have_targets[wwn])
+            extra = sorted(have_targets[wwn] - luns)
+            detail = []
+            if missing:
+                detail.append("缺少 LUN " + "、".join(missing))
+            if extra:
+                detail.append("多出 LUN " + "、".join(extra))
+            problems.append(f"{wwn}: " + "；".join(detail))
+    for wwn in sorted(set(have_targets) - set(want_targets)):
+        problems.append(f"多出 target: {wwn}")
+    return problems
+
+
 def apply_iscsi_locks(
     *, restore: bool = True, extra_locked=()
 ) -> tuple[list[str], list[str]]:
     """从实际导出配置里移除锁定数据集上的 backstore/LUN/target。"""
     if not shutil.which("targetcli"):
+        ISCSI_HEALTH_FILE.unlink(missing_ok=True)
         return [], []
     if not ISCSI_CONFIG.exists() and not ISCSI_DESIRED.exists():
+        ISCSI_HEALTH_FILE.unlink(missing_ok=True)
         return [], []
 
     desired = iscsi_desired_config()
@@ -1815,7 +1979,19 @@ def apply_iscsi_locks(
         if restore:
             proc = run(["targetctl", "restore"], check=False)
             if proc.returncode != 0:
-                print(f"targetctl restore 失败: {(proc.stderr or proc.stdout).strip()[:300]}")
+                print(f"targetctl restore 失败: {(proc.stderr or proc.stdout).strip()[:300]}",
+                      file=sys.stderr)
+    if restore:
+        problems = iscsi_verify_problems(active) + iscsi_kernel_problems(active)
+        if problems:
+            print("iSCSI 配置校验失败: " + "；".join(problems[:8]),
+                  file=sys.stderr)
+        save_iscsi_health({
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "problems": problems,
+            "hidden_targets": hidden_targets,
+            "hidden_stores": sorted(hidden_stores),
+        })
     return hidden_targets, sorted(hidden_stores)
 
 
@@ -6623,6 +6799,25 @@ def _unit_state(name: str, state: str) -> str:
     return (proc.stdout or proc.stderr).strip() or "unknown"
 
 
+GUARD_DROPIN_UNITS = (
+    "smbd.service", "nmbd.service", "wsdd2.service",
+    "rtslib-fb-targetctl.service",
+)
+GUARD_DROPIN_TEXT = """[Unit]
+Requires=nas-lock-guard.service
+After=nas-lock-guard.service
+"""
+
+
+def install_guard_dropins() -> None:
+    """guard 失败时不让 SMB / iSCSI 带着未锁定的加密挂载点启动。"""
+    for unit in GUARD_DROPIN_UNITS:
+        if not unit_exists(unit):
+            continue
+        path = Path("/etc/systemd/system") / f"{unit}.d" / "zz-nas-lock-guard.conf"
+        _write_unit(path, GUARD_DROPIN_TEXT)
+
+
 def install_guard_unit() -> None:
     need_root()
     changed = True
@@ -6637,6 +6832,7 @@ def install_guard_unit() -> None:
         tmp.write_text(GUARD_UNIT_TEXT, encoding="utf-8")
         os.chmod(tmp, 0o644)
         os.replace(tmp, GUARD_UNIT)
+    install_guard_dropins()
     run(["systemctl", "daemon-reload"], check=True)
     run(["systemctl", "enable", "nas-lock-guard.service"], check=True)
     run(["systemctl", "restart", "nas-lock-guard.service"], check=True)
@@ -6711,7 +6907,7 @@ def guard_actions(*, reload: bool) -> tuple[int, list[str], list[str]]:
 def boot_guard() -> int:
     if os.geteuid() != 0:
         print("nas-guard: 需要 root", file=sys.stderr)
-        return 0
+        return 1
     try:
         locked, targets, stores = guard_actions(reload=False)
         print(
@@ -6720,6 +6916,7 @@ def boot_guard() -> int:
         )
     except Exception as exc:
         print(f"nas-guard 失败: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -6729,6 +6926,9 @@ def system_status_lines() -> list[str]:
     enabled = _unit_state("nas-lock-guard.service", "is-enabled") if installed else "未安装"
     active = _unit_state("nas-lock-guard.service", "is-active") if installed else "-"
     lines.append(f"开机保护  {'已安装' if installed else '未安装'} · {enabled} · {active}")
+    locked_shares = load_locked_share_state()
+    if locked_shares:
+        lines.append(f"SMB 锁定  {len(locked_shares)} 个共享不可用")
     if HDD_SLEEP_UNIT.exists():
         lines.append(
             "硬盘休眠  "
@@ -6751,7 +6951,9 @@ def system_status_lines() -> list[str]:
         )
 
     if unit_exists("zfs-load-key.service"):
-        lines.append(f"自动解锁  {_unit_state('zfs-load-key.service', 'is-enabled')}（应为 masked）")
+        key_state = _unit_state("zfs-load-key.service", "is-enabled")
+        suffix = "" if key_state == "masked" else "（建议 masked）"
+        lines.append(f"自动解锁  {key_state}{suffix}")
 
     if zfs_available():
         try:
@@ -6766,6 +6968,10 @@ def system_status_lines() -> list[str]:
 
     target_names, store_names = iscsi_suspended_summary() if shutil.which("targetcli") else ([], [])
     lines.append(f"隐藏 target  {len(target_names)} 个")
+    if shutil.which("targetcli"):
+        health = load_iscsi_health()
+        if health.get("problems"):
+            lines.append(f"iSCSI 校验  {len(health['problems'])} 项不一致")
     if space_monitor_needed() or load_space_alerts():
         space_alerts = load_space_alerts()
         lines.append(
@@ -6785,16 +6991,26 @@ def cmd_system_integrate(args) -> None:
     ensure_no_guest_shares()
     ensure_share_exec_defaults()
 
+    encrypted = zfs_encrypted_datasets() if zfs_available() else []
     noauto = 0
-    if zfs_available():
-        for row in zfs_encrypted_datasets():
-            if row.get("type") != "filesystem" or "/" not in row["name"]:
-                continue
-            if row.get("mountpoint") == "/":
-                continue
-            if row.get("canmount") != "noauto":
-                run(["zfs", "set", "canmount=noauto", row["name"]], check=True)
-                noauto += 1
+    for row in encrypted:
+        if row.get("type") != "filesystem" or "/" not in row["name"]:
+            continue
+        if row.get("mountpoint") == "/":
+            continue
+        if row.get("canmount") != "noauto":
+            run(["zfs", "set", "canmount=noauto", row["name"]], check=True)
+            noauto += 1
+
+    # prompt 类型密钥如果交给 zfs-load-key.service，会在开机时卡住等待输入
+    prompt_keys = [
+        row for row in encrypted
+        if str(row.get("keylocation") or "").strip() == "prompt"
+    ]
+    if prompt_keys:
+        proc = run(["systemctl", "mask", "zfs-load-key.service"], check=False)
+        if proc.returncode == 0:
+            print("已 mask zfs-load-key.service（加密数据集需要手动解锁）")
 
     install_guard_unit()
     install_hdd_sleep_unit()
@@ -7001,6 +7217,10 @@ def main_info_lines() -> list[str]:
         discovery = "未配置"
 
     lines = [f"SMB    {shares} 个共享 · {users} 个用户 · 网络发现 {discovery}"]
+    locked_shares = load_locked_share_state()
+    if locked_shares:
+        lines.append(
+            f"SMB 锁定  {len(locked_shares)} 个共享不可用（加密数据集未解锁）")
     if zfs_available():
         lines.append(f"ZFS    {len(zfs_pools())} 个池")
     if shutil.which("lsblk"):
@@ -7065,6 +7285,9 @@ def main_info_lines() -> list[str]:
         target_count = len(iscsi_targets())
         service = _service_state("rtslib-fb-targetctl")
         lines.append(f"iSCSI  {target_count} 块磁盘 · 服务 {service}")
+        health = load_iscsi_health()
+        if health.get("problems"):
+            lines.append(f"iSCSI 校验  {len(health['problems'])} 项不一致")
     if zfs_available():
         try:
             encrypted = [row for row in zfs_encrypted_datasets()

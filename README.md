@@ -2,7 +2,7 @@
 
 一个单文件、纯交互式的 Samba 管理工具。只依赖 Python 3 标准库，不需要 Web 服务、数据库或后台进程。
 
-当前版本：**9.12**。
+当前版本：**9.13**。
 
 ```
 /usr/local/bin/nas
@@ -20,9 +20,9 @@
 | ZFS | 存储池状态、scrub、数据集/zvol 创建删除、快照创建/回滚/删除、加密数据集密钥管理 |
 | 自动快照 | 每个数据集可单独设置计划，按计划创建 ZFS 快照并清理超过保留份数的旧快照 |
 | 硬盘 | 磁盘列表、SMART、机械硬盘休眠/状态监控/异常唤醒保护/推送提醒、系统盘/ZFS 池空间监控、创建/导入 ZFS 池 |
-| 加密联动 | 未解锁时访问被拒绝、停止导出 iSCSI LUN；解锁后自动挂载/恢复 |
+| 加密联动 | 未解锁时临时隐藏 SMB 共享、停止导出 iSCSI LUN；解锁后自动挂载/恢复并校验 |
 | 依赖 | 检查 ZFS / SMB / iSCSI / wsdd2，按缺失项安装 |
-| 系统集成 | 一键安装依赖、启用服务、安装开机保护、设置 canmount=noauto |
+| 系统集成 | 一键安装依赖、启用服务、安装开机保护、设置 canmount=noauto、mask 自动解锁服务 |
 | 网络发现 | 开关 NetBIOS + WS-Discovery（让 NAS 出现在 Windows「网络」） |
 | 安全 | 写入前 testparm 校验、自动备份、原子替换、热加载 |
 
@@ -445,8 +445,8 @@ canmount=noauto
 
 | 对象 | 未解锁时 |
 |---|---|
-| 直接指向加密数据集（或它内部）的 SMB 共享 | 不修改 SMB 共享配置；共享可能仍显示，但占位目录是 `0700`，客户端访问被拒绝 |
-| 加密数据集作为子目录的上级共享（如 `hdd-1` → `/mnt/hdd-1`） | 共享正常；加密子目录可能显示为空目录，但 `0700 + chattr +i`，无法进入或写入 |
+| 直接指向加密数据集（或它内部）的 SMB 共享 | 临时写入 `available = no`，共享从列表消失；原值记录在 `locked-share-state.json` |
+| 加密数据集作为子目录的上级共享（如 `hdd-1` → `/mnt/hdd-1`） | 共享正常；加密子目录显示为空目录，但 `0700 + chattr +i`，无法进入或写入 |
 | 以该数据集 zvol 为后端的 iSCSI | 从实际 `saveconfig.json` 移除 target/LUN/backstore，客户端发现不到 |
 | 挂载点 | `chattr +i`，防止写进父数据集的占位目录 |
 
@@ -454,8 +454,10 @@ canmount=noauto
 
 1. `zfs load-key`
 2. 如果 SMB 共享用到这个数据集，自动 `zfs mount`
-3. 从期望配置恢复 iSCSI target/LUN，`targetctl restore`
-4. 挂载点有残留时，先改名为 `<path>.orphan-<时间>`，不会直接覆盖
+3. 恢复共享原来的 `available` 值并重载 Samba
+4. 从期望配置恢复 iSCSI target/LUN，`targetctl restore`
+5. 校验 iSCSI 配置和 `targetcli ls`，不匹配时写入 journal 和 `iscsi-health.json`
+6. 挂载点有残留时，先改名为 `<path>.orphan-<时间>`，不会直接覆盖
 
 锁定/卸载顺序：
 
@@ -470,17 +472,22 @@ canmount=noauto
 /var/lib/nas/hdd-status.json               机械硬盘状态/上次变化/历史事件
 /var/lib/nas/push.json                     休眠唤醒推送提醒配置
 /var/lib/nas/iscsi-desired.json            iSCSI 完整期望配置
+/var/lib/nas/locked-share-state.json       SMB 共享锁定前的原值
+/var/lib/nas/iscsi-health.json             iSCSI 恢复校验结果
 /etc/rtslib-fb-target/saveconfig.json      当前实际导出
 /etc/systemd/system/nas-lock-guard.service
 ```
 
 说明：
 
-- 脚本不再修改 `smb.conf` 的 `available`、`hide unreadable` 或 `veto files`
-- 未解锁时，占位目录设为 `0700`、清空 ACL、加 `chattr +i`
-- 共享本身和加密子目录可能仍然出现在 SMB 列表里，但客户端访问会失败
+- 直接受影响的 SMB 共享会临时设为 `available=no`，解锁后恢复原值；父目录共享不会被停用
+- 未解锁时，占位目录设为 `0700`、清空 ACL、尝试加 `chattr +i`；ZFS 不支持时退化为 root-only
+- 共享列表里不会再出现“看得到但打不开”的加密共享
 - 不同层级的同名目录互不影响
-- 如果共享配置了 `force user = root`，SMB 以 root 身份读取，`0700` 仍可访问；占位目录仍受 `chattr +i` 保护
+- `smbd` / `nmbd` / `wsdd2` / `rtslib-fb-targetctl` 通过 drop-in 依赖 `nas-lock-guard.service`；guard 失败时不会带着未锁定挂载点启动
+- `nas-lock-guard.service` 失败会返回非 0，systemd 会阻止上述服务启动
+- 存在 `keylocation=prompt` 的加密数据集时，系统集成会自动 `mask zfs-load-key.service`，避免开机卡在密码输入
+- iSCSI `targetctl restore` 后会比对 `saveconfig.json` 和 `targetcli ls`；不一致会写 journal，并在仪表盘/系统集成状态里显示
 - 新建/修改共享指向未解锁数据集会被拒绝；已解锁但未挂载时会自动挂载
 - 加密父数据集下不允许创建未加密子数据集
 - 卸载密钥后，iSCSI 客户端需要重新扫描/重连；SMB 需要重新打开共享
@@ -504,10 +511,12 @@ canmount=noauto
 
 1. 检查依赖，缺失的可以直接安装
 2. 给所有加密数据集设置 `canmount=noauto`
-3. 写入并启用 `nas-lock-guard.service`、`nas-hdd-sleep.service`、`nas-hdd-monitor.service`
-4. 启用 `smbd`、`nmbd`、`wsdd2`、`rtslib-fb-targetctl`、`zfs-import-cache`、`zfs-mount`、`zfs-zed`
-5. 生成/同步 `/var/lib/nas/iscsi-desired.json`
-6. 清理旧版 SMB 锁定配置，并应用一次 iSCSI 锁定状态
+3. 存在 `keylocation=prompt` 的加密数据集时，自动 `mask zfs-load-key.service`
+4. 写入并启用 `nas-lock-guard.service`、`nas-hdd-sleep.service`、`nas-hdd-monitor.service`
+5. 给 `smbd` / `nmbd` / `wsdd2` / `rtslib-fb-targetctl` 安装依赖 guard 的 systemd drop-in
+6. 启用 `smbd`、`nmbd`、`wsdd2`、`rtslib-fb-targetctl`、`zfs-import-cache`、`zfs-mount`、`zfs-zed`
+7. 生成/同步 `/var/lib/nas/iscsi-desired.json`
+8. 清理旧版 SMB 锁定配置，并按当前加密状态停用/恢复共享、隐藏/恢复 iSCSI
 
 开机保护单元：
 
@@ -1043,7 +1052,7 @@ Windows 侧需要：
 | `NAS_SMB_CONF` | `/etc/samba/smb.conf` |
 | `NAS_BACKUP_DIR` | `/var/backups/nas` |
 | `NAS_ROOTS` | `/mnt,/srv,/home` |
-| `NAS_STATE_DIR` | `/var/lib/nas`（可见性、硬盘休眠/状态/告警、iSCSI 期望配置） |
+| `NAS_STATE_DIR` | `/var/lib/nas`（可见性、硬盘休眠/状态/告警、SMB 锁定状态、iSCSI 期望配置/校验） |
 | `NAS_SKIP_RELOAD` | `0`（设为 1 不执行 smbcontrol，测试用） |
 | `NAS_BOOT_GUARD` | 由 `nas-lock-guard.service` 设为 `1`，只执行开机保护 |
 | `NAS_HDD_SLEEP` | 由 `nas-hdd-sleep.service` 设为 `1`，只应用硬盘休眠设置 |
@@ -1054,9 +1063,9 @@ Windows 侧需要：
 
 **重启后 hdd-1 里面的 xct258 还在，但进不去**
 
-这是预期行为。加密数据集未解锁时，占位目录是 `0700 root:root` 并加了 `chattr +i`。
+这是预期行为。加密数据集未解锁时，占位目录是 `0700 root:root` 并尝试加 `chattr +i`。
 
-脚本不再修改 SMB 配置，所以目录可能仍然显示；客户端访问会被拒绝。解锁并挂载后内容恢复。
+直接指向加密数据集的共享会临时设为 `available=no` 并从列表消失；上级共享仍然可用，但加密子目录无法进入。解锁并挂载后，共享和目录都会恢复。
 
 **重启后加密数据集的共享进不去 / iSCSI 盘不见了**
 
