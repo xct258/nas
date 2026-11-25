@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.13"
+VERSION = "9.14"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 BACKUP_DIR = Path(os.environ.get("NAS_BACKUP_DIR", "/var/backups/nas"))
@@ -1925,7 +1925,7 @@ def iscsi_verify_problems(expected: dict, actual: dict | None = None) -> list[st
 
 
 def apply_iscsi_locks(
-    *, restore: bool = True, extra_locked=()
+    *, restore: bool = True, extra_locked=(), force_restore: bool = False
 ) -> tuple[list[str], list[str]]:
     """从实际导出配置里移除锁定数据集上的 backstore/LUN/target。"""
     if not shutil.which("targetcli"):
@@ -1976,11 +1976,13 @@ def apply_iscsi_locks(
     changed = active != current
     if changed:
         _write_json_file(ISCSI_CONFIG, active)
-        if restore:
-            proc = run(["targetctl", "restore"], check=False)
-            if proc.returncode != 0:
-                print(f"targetctl restore 失败: {(proc.stderr or proc.stdout).strip()[:300]}",
-                      file=sys.stderr)
+    # 开机时 guard 早于 rtslib-fb-targetctl：即使配置没变也要 restore，
+    # 否则内核里还没有 target，健康校验会误报。
+    if restore and (changed or force_restore):
+        proc = run(["targetctl", "restore"], check=False)
+        if proc.returncode != 0:
+            print(f"targetctl restore 失败: {(proc.stderr or proc.stdout).strip()[:300]}",
+                  file=sys.stderr)
     if restore:
         problems = iscsi_verify_problems(active) + iscsi_kernel_problems(active)
         if problems:
@@ -6900,7 +6902,7 @@ def guard_actions(*, reload: bool) -> tuple[int, list[str], list[str]]:
     hidden_targets: list[str] = []
     hidden_stores: list[str] = []
     if shutil.which("targetcli"):
-        hidden_targets, hidden_stores = apply_iscsi_locks()
+        hidden_targets, hidden_stores = apply_iscsi_locks(force_restore=True)
     return locked_count, hidden_targets, hidden_stores
 
 

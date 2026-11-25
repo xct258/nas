@@ -2,7 +2,7 @@
 
 一个单文件、纯交互式的 Samba 管理工具。只依赖 Python 3 标准库，不需要 Web 服务、数据库或后台进程。
 
-当前版本：**9.13**。
+当前版本：**9.14**。
 
 ```
 /usr/local/bin/nas
@@ -488,6 +488,7 @@ canmount=noauto
 - `nas-lock-guard.service` 失败会返回非 0，systemd 会阻止上述服务启动
 - 存在 `keylocation=prompt` 的加密数据集时，系统集成会自动 `mask zfs-load-key.service`，避免开机卡在密码输入
 - iSCSI `targetctl restore` 后会比对 `saveconfig.json` 和 `targetcli ls`；不一致会写 journal，并在仪表盘/系统集成状态里显示
+- 开机时 guard 早于 `rtslib-fb-targetctl`，即使配置没变也会强制执行一次 `targetctl restore`，避免内核里还没有 target 时健康校验误报
 - 新建/修改共享指向未解锁数据集会被拒绝；已解锁但未挂载时会自动挂载
 - 加密父数据集下不允许创建未加密子数据集
 - 卸载密钥后，iSCSI 客户端需要重新扫描/重连；SMB 需要重新打开共享
