@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.14"
+VERSION = "9.15"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 BACKUP_DIR = Path(os.environ.get("NAS_BACKUP_DIR", "/var/backups/nas"))
@@ -90,6 +90,11 @@ GUARD_UNIT = Path("/etc/systemd/system/nas-lock-guard.service")
 INSTALL_PATH = Path(os.environ.get("NAS_INSTALL_PATH", "/usr/local/bin/nas"))
 BOOT_GUARD = os.environ.get("NAS_BOOT_GUARD") == "1"
 AUTO_SNAPSHOT = os.environ.get("NAS_AUTO_SNAPSHOT") == "1"
+SCRUB = os.environ.get("NAS_SCRUB") == "1"
+SCRUB_POOLS = [p.strip() for p in os.environ.get("NAS_SCRUB_POOLS", "").split(",") if p.strip()]
+SCRUB_DRY_RUN = os.environ.get("NAS_SCRUB_DRY_RUN") == "1"
+DISABLE_EXTERNAL_SCRUB = os.environ.get("NAS_DISABLE_EXTERNAL_SCRUB") == "1"
+SCRUB_GUARD_FILE = STATE_DIR / "scrub-managed.json"
 ALLOWED_ROOTS = [
     Path(p).resolve()
     for p in os.environ.get("NAS_ROOTS", "/mnt,/srv,/home").split(",")
@@ -2702,6 +2707,103 @@ def cmd_zfs_unmount(args) -> None:
     run(["zfs", "unmount", args.dataset], check=True)
     print(f"已卸载挂载点: {args.dataset}")
     after_dataset_locked()
+
+
+def disable_external_scrub() -> None:
+    """Disable zfsutils-linux scrub cron/timers; nas manages scrub only."""
+    changed: list[str] = []
+    cron = Path("/etc/cron.d/zfsutils-linux")
+    if cron.exists():
+        try:
+            original = cron.read_text(encoding="utf-8")
+        except OSError:
+            original = ""
+        new_lines = []
+        edited = False
+        for line in original.splitlines():
+            if "/usr/lib/zfs-linux/scrub" in line and not line.lstrip().startswith("#"):
+                new_lines.append("#" + line)
+                edited = True
+            else:
+                new_lines.append(line)
+        if edited:
+            try:
+                BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+                backup = BACKUP_DIR / (
+                    "zfsutils-linux.bak.%s" % time.strftime("%Y%m%d-%H%M%S")
+                )
+                backup.write_text(original, encoding="utf-8")
+            except OSError:
+                pass
+            body = "\n".join(new_lines)
+            if original.endswith("\n"):
+                body += "\n"
+            tmp = cron.with_name(cron.name + ".tmp")
+            tmp.write_text(body, encoding="utf-8")
+            tmp.chmod(0o644)
+            os.replace(tmp, cron)
+            changed.append("cron scrub")
+
+    try:
+        for unit in ("zfs-scrub-monthly@.timer", "zfs-scrub-weekly@.timer"):
+            state = (run(["systemctl", "is-enabled", unit], check=False).stdout or "").strip()
+            if state != "masked":
+                run(["systemctl", "disable", "--now", unit], check=False)
+                run(["systemctl", "mask", unit], check=False)
+                changed.append(unit)
+    except NasError:
+        pass
+
+    if changed:
+        print("已禁用外部 scrub 定时任务: " + ", ".join(changed))
+        print("scrub 现在只由 nas 管理")
+
+
+def ensure_scrub_managed() -> None:
+    if SCRUB_GUARD_FILE.exists():
+        return
+    disable_external_scrub()
+    try:
+        SCRUB_GUARD_FILE.write_text(
+            json.dumps({"managed_by": "nas", "time": time.time()}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def scrub_pool_running(pool: str) -> bool:
+    proc = run(["zpool", "status", "-p", pool], check=False)
+    text = (proc.stdout or "") + (proc.stderr or "")
+    return "scrub in progress" in text or "resilver in progress" in text
+
+
+def scrub_run() -> int:
+    need_root()
+    if not zfs_available():
+        print("zfs/zpool 不可用", file=sys.stderr)
+        return 1
+    known = {row["name"] for row in zfs_pools()}
+    pools = SCRUB_POOLS or sorted(known)
+    rc = 0
+    for pool in pools:
+        if pool not in known:
+            print(f"存储池不存在: {pool}", file=sys.stderr)
+            rc = 1
+            continue
+        if scrub_pool_running(pool):
+            print(f"{pool}: scrub/resilver 已在运行，跳过")
+            continue
+        if SCRUB_DRY_RUN:
+            print(f"{pool}: 将执行 zpool scrub {pool}（dry-run）")
+            continue
+        try:
+            run(["zpool", "scrub", pool], check=True)
+            print(f"{pool}: 已启动 scrub")
+        except NasError as exc:
+            print(f"{pool}: {exc}", file=sys.stderr)
+            rc = 1
+    return rc
 
 
 def cmd_zfs_scrub(args) -> None:
@@ -7349,6 +7451,12 @@ def main(argv: list[str] | None = None) -> int:
     if AUTO_SNAPSHOT:
         return auto_snapshot_run(
             schedule=(os.environ.get("NAS_AUTO_SNAPSHOT_SCHEDULE") or "").strip() or None)
+    if DISABLE_EXTERNAL_SCRUB:
+        disable_external_scrub()
+        return 0
+    ensure_scrub_managed()
+    if SCRUB:
+        return scrub_run()
     if HDD_SLEEP:
         apply_hdd_sleep_settings()
     if HDD_MONITOR:

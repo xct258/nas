@@ -1,0 +1,12 @@
+[Unit]
+Description=NAS ZFS scrub (via nas)
+After=zfs-import.target zfs-mount.service
+
+[Service]
+Type=oneshot
+Environment=NAS_NO_SELF_INSTALL=1
+Environment=NAS_SCRUB=1
+ExecStart=/usr/local/bin/nas
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=30

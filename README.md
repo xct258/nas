@@ -2,7 +2,7 @@
 
 一个单文件、纯交互式的 Samba 管理工具。只依赖 Python 3 标准库，不需要 Web 服务、数据库或后台进程。
 
-当前版本：**9.14**。
+当前版本：**9.15**。
 
 ```
 /usr/local/bin/nas
@@ -17,7 +17,7 @@
 | 权限 | 查看、设置（用户/组 rwx）、重置（多选收回 + 可选重置属主/基础权限） |
 | 用户 | 查看、添加、重置密码、启用/禁用、删除（可同时删除 Linux 用户） |
 | iSCSI | 新建/删除 iSCSI 磁盘、ZFS zvol、initiator ACL、CHAP、Portal |
-| ZFS | 存储池状态、scrub、数据集/zvol 创建删除、快照创建/回滚/删除、加密数据集密钥管理 |
+| ZFS | 存储池状态、scrub（含定时管理）、数据集/zvol 创建删除、快照创建/回滚/删除、加密数据集密钥管理 |
 | 自动快照 | 每个数据集可单独设置计划，按计划创建 ZFS 快照并清理超过保留份数的旧快照 |
 | 硬盘 | 磁盘列表、SMART、机械硬盘休眠/状态监控/异常唤醒保护/推送提醒、系统盘/ZFS 池空间监控、创建/导入 ZFS 池 |
 | 加密联动 | 未解锁时临时隐藏 SMB 共享、停止导出 iSCSI LUN；解锁后自动挂载/恢复并校验 |
@@ -26,7 +26,7 @@
 | 网络发现 | 开关 NetBIOS + WS-Discovery（让 NAS 出现在 Windows「网络」） |
 | 安全 | 写入前 testparm 校验、自动备份、原子替换、热加载 |
 
-不包含：Web 面板、SMB 会话管理、定时任务。
+不包含：Web 面板、SMB 会话管理、通用 cron 调度；自动快照、硬盘监控和 scrub 由 systemd timer 触发 nas 执行。
 
 ## 环境要求
 
@@ -398,6 +398,17 @@ iSCSI 管理菜单里直接提供：
 
 - 查看大小、已用、可用、健康、碎片
 - 启动 `zpool scrub`
+
+### ZFS scrub 定时
+
+`nas` 可以非交互执行 scrub，并统一接管 scrub 计划：
+
+- `NAS_SCRUB=1 nas`：对全部池执行 `zpool scrub`；已经在 scrub/resilver 的池会跳过
+- `NAS_SCRUB_POOLS=backup-1,ssd-1`：只处理指定池
+- `NAS_SCRUB_DRY_RUN=1`：只打印计划，不实际执行
+- 首次运行/安装时会禁用 `zfsutils-linux` 自带的 scrub cron，并 mask `zfs-scrub-monthly@.timer` / `zfs-scrub-weekly@.timer`；TRIM 不受影响
+- `NAS_DISABLE_EXTERNAL_SCRUB=1 nas`：在 `zfsutils-linux` 升级后重新禁用外部 scrub
+- 推荐用 `systemd/nas-zfs-scrub.service` + `.timer` 触发；示例计划是 5 月/11 月第二个周日 00:24，可按需修改 `OnCalendar`
 
 ### 数据集
 
@@ -1058,6 +1069,10 @@ Windows 侧需要：
 | `NAS_BOOT_GUARD` | 由 `nas-lock-guard.service` 设为 `1`，只执行开机保护 |
 | `NAS_HDD_SLEEP` | 由 `nas-hdd-sleep.service` 设为 `1`，只应用硬盘休眠设置 |
 | `NAS_HDD_MONITOR` | 由 `nas-hdd-monitor.service` 设为 `1`，运行状态监控 |
+| `NAS_SCRUB` | 由 `nas-zfs-scrub.service` 设为 `1`，只执行 scrub |
+| `NAS_SCRUB_POOLS` | 空（全部池），逗号分隔的池名 |
+| `NAS_SCRUB_DRY_RUN` | `0`（设为 1 只打印，不执行） |
+| `NAS_DISABLE_EXTERNAL_SCRUB` | `0`（设为 1 强制禁用外部 scrub 定时任务） |
 | `NAS_NO_SELF_INSTALL` | `0`（设为 1 禁止自动安装/更新） |
 
 ## 常见问题

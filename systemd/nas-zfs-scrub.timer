@@ -1,0 +1,11 @@
+[Unit]
+Description=NAS ZFS scrub schedule (May/November, second Sunday)
+
+[Timer]
+# Adjust as needed. Default: second Sunday of May and November at 00:24.
+OnCalendar=Sun *-05-08..14 00:24:00
+OnCalendar=Sun *-11-08..14 00:24:00
+Unit=nas-zfs-scrub.service
+
+[Install]
+WantedBy=timers.target
