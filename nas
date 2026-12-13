@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.15"
+VERSION = "9.16"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 BACKUP_DIR = Path(os.environ.get("NAS_BACKUP_DIR", "/var/backups/nas"))
@@ -95,6 +95,8 @@ SCRUB_POOLS = [p.strip() for p in os.environ.get("NAS_SCRUB_POOLS", "").split(",
 SCRUB_DRY_RUN = os.environ.get("NAS_SCRUB_DRY_RUN") == "1"
 DISABLE_EXTERNAL_SCRUB = os.environ.get("NAS_DISABLE_EXTERNAL_SCRUB") == "1"
 SCRUB_GUARD_FILE = STATE_DIR / "scrub-managed.json"
+AUTO_SNAP_LOCK = STATE_DIR / "auto-snapshot.lock"
+LONG_TIMEOUT = 3600
 ALLOWED_ROOTS = [
     Path(p).resolve()
     for p in os.environ.get("NAS_ROOTS", "/mnt,/srv,/home").split(",")
@@ -139,6 +141,8 @@ def _install_self(source: Path, target: Path) -> bool:
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.tmp")
         tmp.write_bytes(data)
+        with open(tmp, "rb") as handle:
+            os.fsync(handle.fileno())
         os.chmod(tmp, 0o755)
         os.replace(tmp, target)
         return True
@@ -1468,6 +1472,10 @@ def write_wsdd2_name(name: str, workgroup: str) -> bool:
     binary = shutil.which("wsdd2")
     if not binary:
         return False
+    if not NETBIOS_RE.fullmatch(name or ""):
+        return False
+    if not NETBIOS_RE.fullmatch(workgroup or ""):
+        workgroup = "WORKGROUP"
     content = (
         "[Service]\n"
         "ExecStart=\n"
@@ -1481,6 +1489,8 @@ def write_wsdd2_name(name: str, workgroup: str) -> bool:
         WSDD2_OVERRIDE.parent.mkdir(parents=True, exist_ok=True)
         tmp = WSDD2_OVERRIDE.with_name(WSDD2_OVERRIDE.name + ".tmp")
         tmp.write_text(content, encoding="utf-8")
+        with open(tmp, "rb") as handle:
+            os.fsync(handle.fileno())
         os.chmod(tmp, 0o644)
         os.replace(tmp, WSDD2_OVERRIDE)
         run(["systemctl", "daemon-reload"], check=False)
@@ -2214,6 +2224,8 @@ def cmd_iscsi_delete(args) -> None:
     target = next((t for t in iscsi_targets() if t["iqn"] == args.target_iqn), None)
     if target is None:
         raise NasError(f"target 不存在: {args.target_iqn}")
+    if getattr(args, "confirm", "") != args.target_iqn:
+        raise NasError("删除前请完整输入 target IQN")
     backstore = ""
     if target["luns"]:
         backstore = target["luns"][0].get("storage_object", "").rsplit("/", 1)[-1]
@@ -2562,6 +2574,8 @@ def cmd_zfs_destroy_dataset(args) -> None:
         raise NasError("不允许删除存储池根数据集")
     if not zfs_dataset_exists(name):
         raise NasError(f"数据集不存在: {name}")
+    if getattr(args, "confirm", "") != name:
+        raise NasError("删除前请完整输入数据集名称")
     zvol_root = f"/dev/zvol/{name}"
     for store in iscsi_storage_all():
         dev = store.get("dev", "")
@@ -2583,7 +2597,7 @@ def cmd_zfs_destroy_dataset(args) -> None:
     if args.recursive:
         cmd.append("-r")
     cmd.append(name)
-    run(cmd, check=True)
+    run(cmd, check=True, timeout=LONG_TIMEOUT)
     if mountpoint.startswith("/"):
         set_immutable(mountpoint, False)
         try:
@@ -2709,15 +2723,31 @@ def cmd_zfs_unmount(args) -> None:
     after_dataset_locked()
 
 
-def disable_external_scrub() -> None:
-    """Disable zfsutils-linux scrub cron/timers; nas manages scrub only."""
+def _scrub_timers_masked() -> bool:
+    for unit in ("zfs-scrub-monthly@.timer", "zfs-scrub-weekly@.timer"):
+        for base in (Path("/etc/systemd/system"), Path("/run/systemd/system")):
+            path = base / unit
+            try:
+                if path.is_symlink() and os.readlink(path) == "/dev/null":
+                    break
+            except OSError:
+                continue
+        else:
+            return False
+    return True
+
+
+def disable_external_scrub() -> bool:
+    """Disable zfsutils-linux scrub cron/timers; return True on success."""
     changed: list[str] = []
+    ok = True
     cron = Path("/etc/cron.d/zfsutils-linux")
     if cron.exists():
         try:
             original = cron.read_text(encoding="utf-8")
         except OSError:
             original = ""
+            ok = False
         new_lines = []
         edited = False
         for line in original.splitlines():
@@ -2735,14 +2765,20 @@ def disable_external_scrub() -> None:
                 backup.write_text(original, encoding="utf-8")
             except OSError:
                 pass
-            body = "\n".join(new_lines)
-            if original.endswith("\n"):
-                body += "\n"
-            tmp = cron.with_name(cron.name + ".tmp")
-            tmp.write_text(body, encoding="utf-8")
-            tmp.chmod(0o644)
-            os.replace(tmp, cron)
-            changed.append("cron scrub")
+            try:
+                body = "\n".join(new_lines)
+                if original.endswith("\n"):
+                    body += "\n"
+                tmp = cron.with_name(cron.name + ".tmp")
+                tmp.write_text(body, encoding="utf-8")
+                with open(tmp, "rb") as handle:
+                    os.fsync(handle.fileno())
+                tmp.chmod(0o644)
+                os.replace(tmp, cron)
+                changed.append("cron scrub")
+            except OSError as exc:
+                print(f"禁用 scrub cron 失败: {exc}", file=sys.stderr)
+                ok = False
 
     try:
         for unit in ("zfs-scrub-monthly@.timer", "zfs-scrub-weekly@.timer"):
@@ -2750,26 +2786,50 @@ def disable_external_scrub() -> None:
             if state != "masked":
                 run(["systemctl", "disable", "--now", unit], check=False)
                 run(["systemctl", "mask", unit], check=False)
-                changed.append(unit)
-    except NasError:
-        pass
+                state = (run(["systemctl", "is-enabled", unit], check=False).stdout or "").strip()
+                if state == "masked":
+                    changed.append(unit)
+                else:
+                    print(f"{unit} 屏蔽失败", file=sys.stderr)
+                    ok = False
+    except NasError as exc:
+        print(f"禁用 scrub timer 失败: {exc}", file=sys.stderr)
+        ok = False
 
     if changed:
         print("已禁用外部 scrub 定时任务: " + ", ".join(changed))
+    if ok:
         print("scrub 现在只由 nas 管理")
+    return ok
 
 
-def ensure_scrub_managed() -> None:
-    if SCRUB_GUARD_FILE.exists():
-        return
-    disable_external_scrub()
-    try:
-        SCRUB_GUARD_FILE.write_text(
-            json.dumps({"managed_by": "nas", "time": time.time()}, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
+def ensure_scrub_managed(force: bool = False) -> bool:
+    cron = Path("/etc/cron.d/zfsutils-linux")
+    need = force or not SCRUB_GUARD_FILE.exists() or not _scrub_timers_masked()
+    if not need and cron.exists():
+        try:
+            need = cron.stat().st_mtime > SCRUB_GUARD_FILE.stat().st_mtime
+            if not need:
+                text = cron.read_text(encoding="utf-8")
+                need = any(
+                    "/usr/lib/zfs-linux/scrub" in line and not line.lstrip().startswith("#")
+                    for line in text.splitlines()
+                )
+        except OSError:
+            need = True
+    if not need:
+        return True
+    ok = disable_external_scrub()
+    if ok:
+        try:
+            _write_json_file(SCRUB_GUARD_FILE, {
+                "managed_by": "nas",
+                "time": time.time(),
+            })
+        except OSError as exc:
+            print(f"写入 scrub 标记失败: {exc}", file=sys.stderr)
+            return False
+    return ok
 
 
 def scrub_pool_running(pool: str) -> bool:
@@ -2784,7 +2844,7 @@ def scrub_run() -> int:
         print("zfs/zpool 不可用", file=sys.stderr)
         return 1
     known = {row["name"] for row in zfs_pools()}
-    pools = SCRUB_POOLS or sorted(known)
+    pools = list(dict.fromkeys(SCRUB_POOLS or sorted(known)))
     rc = 0
     for pool in pools:
         if pool not in known:
@@ -2810,6 +2870,9 @@ def cmd_zfs_scrub(args) -> None:
     need_root()
     if not any(pool["name"] == args.pool for pool in zfs_pools()):
         raise NasError(f"存储池不存在: {args.pool}")
+    if scrub_pool_running(args.pool):
+        print(f"{args.pool} 已在 scrub/resilver，跳过")
+        return
     run(["zpool", "scrub", args.pool], check=True)
     print(f"已启动 {args.pool} 的 scrub")
 
@@ -2841,11 +2904,13 @@ def cmd_zfs_snapshot_destroy(args) -> None:
     dataset = snapshot.split("@", 1)[0]
     if not any(s["name"] == snapshot for s in zfs_snapshots(dataset)):
         raise NasError(f"快照不存在: {snapshot}")
+    if getattr(args, "confirm", "") != snapshot:
+        raise NasError("删除前请完整输入快照名称")
     cmd = ["zfs", "destroy"]
     if args.recursive:
         cmd.append("-r")
     cmd.append(snapshot)
-    run(cmd, check=True)
+    run(cmd, check=True, timeout=LONG_TIMEOUT)
     print(f"已删除快照 {snapshot}")
 
 
@@ -2863,7 +2928,7 @@ def cmd_zfs_snapshot_rollback(args) -> None:
     if args.recursive:
         cmd += ["-r", "-R"]
     cmd.append(snapshot)
-    run(cmd, check=True)
+    run(cmd, check=True, timeout=LONG_TIMEOUT)
     print(f"已回滚到 {snapshot}")
 
 
@@ -3004,6 +3069,25 @@ def auto_snapshot_sleeping_pools(datasets: list[str]) -> dict[str, list[str]]:
 
 def auto_snapshot_run(only_pending: bool = False,
                       schedule: str | None = None) -> int:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        handle = open(AUTO_SNAP_LOCK, "w")
+    except OSError as exc:
+        print(f"无法创建自动快照锁: {exc}", file=sys.stderr, flush=True)
+        return 1
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("自动快照已有实例在运行，跳过", flush=True)
+            return 0
+        return _auto_snapshot_run(only_pending=only_pending, schedule=schedule)
+    finally:
+        handle.close()
+
+
+def _auto_snapshot_run(only_pending: bool = False,
+                       schedule: str | None = None) -> int:
     """创建快照并按保留数清理。
 
     schedule 为 None 时处理所有数据集；否则只处理该计划下的数据集。
@@ -3057,7 +3141,8 @@ def auto_snapshot_run(only_pending: bool = False,
         rows = [row for row in zfs_snapshots(dataset)
                 if row["snapshot"].startswith(AUTO_SNAP_PREFIX)]
         for row in rows[:-keep]:
-            if run(["zfs", "destroy", row["name"]], check=False).returncode == 0:
+            if run(["zfs", "destroy", row["name"]], check=False,
+                   timeout=LONG_TIMEOUT).returncode == 0:
                 pruned += 1
 
     cfg["pending"] = sorted(pending)
@@ -3119,6 +3204,8 @@ def _write_unit(path: Path, text: str) -> bool:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(text, encoding="utf-8")
+        with open(tmp, "rb") as handle:
+            os.fsync(handle.fileno())
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
     return changed
@@ -3158,7 +3245,7 @@ def sync_auto_snapshot_timers(cfg: dict) -> None:
                 pass
 
     run(["systemctl", "daemon-reload"], check=True)
-    for svc_name, spec in wanted.items():
+    for svc_name in wanted:
         timer = Path(svc_name).with_suffix(".timer").name
         run(["systemctl", "enable", "--now", timer], check=True)
 
@@ -3296,7 +3383,6 @@ def ui_auto_snapshot_menu() -> None:
                 print("没有可用的文件系统数据集。")
                 pause()
                 continue
-            current = {row["name"] for row in cfg["datasets"]}
             picked = select_multi(
                 "选择要自动快照的数据集",
                 [(row["name"], row["name"]) for row in rows],
@@ -3722,11 +3808,7 @@ def load_push_config() -> dict:
 
 
 def save_push_config(config: dict) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = PUSH_FILE.with_name(PUSH_FILE.name + ".tmp")
-    tmp.write_text(json.dumps(config, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                   encoding="utf-8")
-    os.replace(tmp, PUSH_FILE)
+    _write_json_file(PUSH_FILE, config)
 
 
 def push_message(title: str, message: str, status: str = "info",
@@ -3743,8 +3825,12 @@ def push_message(title: str, message: str, status: str = "info",
         "msg_type": "markdown",
         "mode": mode if mode in {"append", "overwrite"} else "append",
     }
+    url = str(config.get("url") or "").strip()
+    if not url.startswith(("http://", "https://")):
+        print(f"推送地址不合法，已跳过: {url}", file=sys.stderr, flush=True)
+        return False
     request = urllib.request.Request(
-        config["url"],
+        url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -4424,12 +4510,6 @@ def _read_secret_raw(prompt: str) -> str:
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
-def ask_text(prompt: str, default: str = "") -> str:
-    suffix = f" [{default}]" if default else ""
-    raw = read_line(f"{prompt}{suffix}: ")
-    return raw or default
-
-
 def ask_optional(prompt: str) -> str | None:
     raw = read_line(f"{prompt}（回车保留）: ")
     return raw or None
@@ -4831,14 +4911,6 @@ def _ui_input(title, default="", hint="", secret=False):
             return None
 
 
-def _ui_confirm(title, default=True):
-    options = ["是", "否"] if default else ["否", "是"]
-    idx = _ui_choice(title, options, 0)
-    if idx is None:
-        return None
-    return options[idx] == "是"
-
-
 # ---------------------------------------------------------- 兼容旧调用接口
 def select_one(title, options, default=0, info=None):
     if _UI_SCREEN is None:
@@ -5038,7 +5110,6 @@ def interactive() -> int:
     if curses is None:
         return _interactive_raw()
 
-    global _UI_SCREEN
     old_stdout = sys.stdout
     sys.stdout = _BufferedOut()
     try:
@@ -5765,7 +5836,7 @@ def ui_iscsi_delete(target: dict) -> None:
     answer = ask_confirm("同时删除 backstore 映射（zvol 不删除）？", True)
     if answer is None:
         return
-    cmd_iscsi_delete(NS(target_iqn=target["iqn"], delete_backstore=answer))
+    cmd_iscsi_delete(NS(target_iqn=target["iqn"], delete_backstore=answer, confirm=typed))
 
 
 def ui_iscsi_service(action: str) -> None:
@@ -6079,7 +6150,7 @@ def ui_zfs_datasets() -> None:
             if recursive is None:
                 continue
             try:
-                cmd_zfs_destroy_dataset(NS(name=dataset["name"], recursive=recursive))
+                cmd_zfs_destroy_dataset(NS(name=dataset["name"], recursive=recursive, confirm=typed))
             except NasError as exc:
                 print(f"错误: {exc}")
             pause()
@@ -6157,7 +6228,7 @@ def ui_zfs_snapshots() -> None:
                 continue
             try:
                 cmd_zfs_snapshot_destroy(NS(
-                    snapshot=snapshot["name"], recursive=recursive))
+                    snapshot=snapshot["name"], recursive=recursive, confirm=typed))
             except NasError as exc:
                 print(f"错误: {exc}")
             pause()
@@ -7452,8 +7523,7 @@ def main(argv: list[str] | None = None) -> int:
         return auto_snapshot_run(
             schedule=(os.environ.get("NAS_AUTO_SNAPSHOT_SCHEDULE") or "").strip() or None)
     if DISABLE_EXTERNAL_SCRUB:
-        disable_external_scrub()
-        return 0
+        return 0 if ensure_scrub_managed(force=True) else 1
     ensure_scrub_managed()
     if SCRUB:
         return scrub_run()
