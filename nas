@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.16"
+VERSION = "9.17"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 BACKUP_DIR = Path(os.environ.get("NAS_BACKUP_DIR", "/var/backups/nas"))
@@ -3589,16 +3589,37 @@ def zpool_importable() -> list[dict]:
     proc = run(["zpool", "import"], check=False)
     rows: list[dict] = []
     current = None
+    lines_buf: list[str] = []
+
+    def finish_row() -> None:
+        if current is None:
+            return
+        block = "\n".join(lines_buf)
+        # 旧系统使用过的池（hostid 不同）或需要 -f 的池，提前标记，避免先失败再问
+        current["force_required"] = bool(
+            re.search(
+                r"another system|previously in use|\bhostid\b|'-f'\s+flag|\"-f\"\s+flag|import\s+-f",
+                block,
+                re.I,
+            )
+        )
+
     for line in proc.stdout.splitlines():
         stripped = line.strip()
         if stripped.startswith("pool:"):
+            finish_row()
             current = {
                 "name": stripped.split(":", 1)[1].strip(),
                 "state": "",
+                "force_required": False,
             }
+            lines_buf = [line]
             rows.append(current)
-        elif current is not None and stripped.startswith("state:"):
-            current["state"] = stripped.split(":", 1)[1].strip()
+        elif current is not None:
+            lines_buf.append(line)
+            if stripped.startswith("state:"):
+                current["state"] = stripped.split(":", 1)[1].strip()
+    finish_row()
     return rows
 
 
@@ -6496,21 +6517,53 @@ def ui_disk_import_pool() -> None:
     if not pools:
         print("没有可导入的存储池。")
         return
+    def label(row: dict) -> str:
+        state = row.get("state") or "未知"
+        if row.get("force_required"):
+            return f"{row['name']}  [{state} · 需强制导入]"
+        return f"{row['name']}  [{state}]"
+
     choice = select_one(
         "可导入的存储池",
-        [(f"{row['name']}  [{row['state'] or '未知'}]", row["name"]) for row in pools]
+        [(label(row), row["name"]) for row in pools]
         + [("返回", "back")],
     )
     if choice in (None, "back"):
         return
-    if not ask_confirm(f"导入存储池 {choice}？", True):
-        return
-    try:
-        run(["zpool", "import", choice], check=True, timeout=300)
-    except NasError as exc:
-        print(f"导入失败: {exc}")
-        if not ask_confirm("尝试强制导入 (-f)？可能来自其他系统或主机 ID 不同。", False):
+    selected = next((row for row in pools if row["name"] == choice), {})
+    force_required = bool(selected.get("force_required"))
+    if force_required:
+        if not ask_confirm(
+            f"{choice} 上次被其他系统使用（主机 ID 不同），需要强制导入 (-f)，继续？",
+            False,
+        ):
             return
+        import_cmd = ["zpool", "import", "-f", choice]
+    else:
+        if not ask_confirm(f"导入存储池 {choice}？", True):
+            return
+        import_cmd = ["zpool", "import", choice]
+    try:
+        run(import_cmd, check=True, timeout=300)
+    except NasError as exc:
+        if force_required:
+            print(f"强制导入失败: {exc}")
+            return
+        msg = str(exc)
+        force_hint = re.search(
+            r"previously in use|another system|\bhostid\b|import\s+-f|'-f'",
+            msg,
+            re.I,
+        )
+        if force_hint:
+            if not ask_confirm(
+                "该存储池需要强制导入 (-f) 才能使用，是否继续？", False
+            ):
+                return
+        else:
+            print(f"导入失败: {exc}")
+            if not ask_confirm("尝试强制导入 (-f)？可能来自其他系统或主机 ID 不同。", False):
+                return
         try:
             run(["zpool", "import", "-f", choice], check=True, timeout=300)
         except NasError as force_exc:
