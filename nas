@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.26"
+VERSION = "9.27"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 LOCALE_GEN_FILE = Path(os.environ.get("NAS_LOCALE_GEN", "/etc/locale.gen"))
@@ -5598,6 +5598,12 @@ def _ui_move(rows, sel, step) -> int:
     return sel
 
 
+def _ui_is_warning_line(line: str) -> bool:
+    if any(k in line for k in ("告警", "异常", "未设置", "不一致", "不可用")):
+        return True
+    return bool(re.search(r"(?:未解锁|隐藏\s*target)\s+[1-9]", line))
+
+
 def _ui_draw_dashboard(scr, rows, sel) -> None:
     scr.clear()
     h, w = scr.getmaxyx()
@@ -5612,7 +5618,7 @@ def _ui_draw_dashboard(scr, rows, sel) -> None:
     _ui_box(scr, 0, 0, hh, w, f"nas {VERSION} · 管理面板")
     for i, line in enumerate(info):
         attr = 0
-        if any(k in line for k in ("告警", "未解锁", "异常", "未设置")):
+        if _ui_is_warning_line(line):
             attr = _ui_color(4)
         _ui_add(scr, 1 + i, 2, line, attr)
 
