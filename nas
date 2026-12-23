@@ -53,8 +53,9 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.23"
+VERSION = "9.24"
 
+SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 LOCALE_GEN_FILE = Path(os.environ.get("NAS_LOCALE_GEN", "/etc/locale.gen"))
 LOCALE_CONF_FILE = Path(os.environ.get("NAS_LOCALE_CONF", "/etc/locale.conf"))
 CHINESE_LOCALE = "zh_CN.UTF-8"
