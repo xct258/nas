@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.25"
+VERSION = "9.26"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 LOCALE_GEN_FILE = Path(os.environ.get("NAS_LOCALE_GEN", "/etc/locale.gen"))
@@ -935,6 +935,75 @@ def acl_user_names(path: Path) -> list[str]:
     return sorted(names)
 
 
+def ensure_ancestor_traverse(path: Path, users: list[str] | None = None,
+                             groups: list[str] | None = None) -> list[str]:
+    """确保用户/组能穿过共享目录的所有父目录（至少需要 x 权限）。"""
+    users = [u for u in (users or []) if u and u != "root"]
+    groups = [g for g in (groups or []) if g and g != "root"]
+    if not users and not groups:
+        return []
+    resolved = path.resolve()
+    allowed = next(
+        (root for root in ALLOWED_ROOTS
+         if resolved == root or root in resolved.parents),
+        None,
+    )
+    if allowed is None:
+        return []
+
+    ancestors: list[Path] = []
+    cur = resolved.parent
+    while True:
+        ancestors.append(cur)
+        if cur == allowed or cur.parent == cur:
+            break
+        if allowed not in cur.parents:
+            break
+        cur = cur.parent
+
+    changed: list[str] = []
+    for ancestor in ancestors:
+        proc = run(["getfacl", "-p", "-E", str(ancestor)], check=False)
+        if proc.returncode != 0:
+            continue
+        other_perms = ""
+        named: dict[tuple[str, str], str] = {}
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or line.startswith("default:"):
+                continue
+            parts = line.split(":")
+            if len(parts) != 3:
+                continue
+            kind, name, perms = parts
+            perms = "".join(ch for ch in "rwx" if ch in perms)
+            if kind == "other" and not name:
+                other_perms = perms
+            elif kind in {"user", "group"} and name:
+                named[(kind, name)] = perms
+        if "x" in other_perms:
+            continue
+
+        for user in users:
+            current = named.get(("user", user), "")
+            if "x" in current:
+                continue
+            perms = "".join(ch for ch in "rwx" if ch in current or ch == "x")
+            run(["setfacl", "-m", f"u:{user}:{perms}", str(ancestor)], check=True)
+            changed.append(f"{ancestor} u:{user}:{perms}")
+        for group in groups:
+            current = named.get(("group", group), "")
+            if "x" in current:
+                continue
+            perms = "".join(ch for ch in "rwx" if ch in current or ch == "x")
+            run(["setfacl", "-m", f"g:{group}:{perms}", str(ancestor)], check=True)
+            changed.append(f"{ancestor} g:{group}:{perms}")
+
+    if changed:
+        print("已补充父目录通行权限：" + "、".join(changed))
+    return changed
+
+
 def sync_visibility(share: str, path: str) -> None:
     """文件系统 ACL 变化后，按当前 ABSE 状态重建共享 ACL。"""
     conf = SmbConf(SMB_CONF).load()
@@ -983,6 +1052,7 @@ def apply_visibility(share: str, path: str, hide: bool, extras: list[str], writa
     accounts = samba_account_names()
     authorized = [name for name in acl_user_names(Path(path)) if name in accounts]
     extras = [name for name in extras if name in accounts]
+    ensure_ancestor_traverse(Path(path), users=authorized + extras)
     no_authorized = hide and not authorized
 
     conf = SmbConf(SMB_CONF).load()
@@ -1064,6 +1134,7 @@ def cmd_share_add(args) -> None:
 
     hide = getattr(args, "hide_visibility", None)
 
+    ensure_ancestor_traverse(path, users=acl_user_names(path))
     conf.upsert(name, values)
     result = conf.save()
     report("已添加共享", f"{name} -> {path}", result)
@@ -1108,6 +1179,7 @@ def cmd_share_edit(args) -> None:
                 raise NasError(
                     f"无法设置 {new_path} 的属主/权限: {exc.strerror or exc}") from None
         values["path"] = str(new_path)
+        ensure_ancestor_traverse(new_path, users=acl_user_names(new_path))
     if args.comment is not None:
         values["comment"] = args.comment
     if args.read_only is not None:
@@ -1501,6 +1573,11 @@ def cmd_acl_set(args) -> None:
         raise NasError("至少指定一个 --user 或 --group")
 
     changed = apply_owner_mode(target, args.recursive)
+    ensure_ancestor_traverse(
+        target,
+        users=[e["name"] for e in entries if e["type"] == "user"],
+        groups=[e["name"] for e in entries if e["type"] == "group"],
+    )
 
     access = ",".join(
         f"{'u' if e['type'] == 'user' else 'g'}:{e['name']}:{e['perms']}" for e in entries
