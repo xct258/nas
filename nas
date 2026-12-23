@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.19"
+VERSION = "9.20"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 BACKUP_DIR = Path(os.environ.get("NAS_BACKUP_DIR", "/var/backups/nas"))
@@ -2341,6 +2341,13 @@ DEPENDENCIES = [
         "services": [],
         "optional": True,
     },
+    {
+        "key": "docker", "name": "Docker",
+        "packages": ["docker.io", "docker-compose"],
+        "commands": ["docker", "docker-compose"],
+        "services": ["docker", "containerd"],
+        "optional": True,
+    },
 ]
 
 
@@ -2363,6 +2370,8 @@ def dependency_status() -> list[dict]:
             detail = "已安装 · smartctl"
         elif dep["key"] == "hdparm" and ok:
             detail = "已安装 · hdparm"
+        elif dep["key"] == "docker" and ok:
+            detail = f"已安装 · 服务 {_service_state('docker')}"
         elif not ok:
             detail = "未安装" + ("（可选）" if dep["optional"] else "")
 

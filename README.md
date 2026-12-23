@@ -2,7 +2,7 @@
 
 一个单文件、纯交互式的 Samba 管理工具。只依赖 Python 3 标准库，不需要 Web 服务、数据库或后台进程。
 
-当前版本：**9.19**。
+当前版本：**9.20**。
 
 ```
 /usr/local/bin/nas
@@ -964,6 +964,7 @@ systemctl enable --now <services>
 | 网络发现 | `wsdd2` | `wsdd2` |
 | 硬盘工具 | `smartmontools` | 无（可选） |
 | 休眠工具 | `hdparm` | 无（可选） |
+| Docker | `docker.io`、`docker-compose` | `docker`、`containerd`（可选） |
 
 注意：
 
