@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.22"
+VERSION = "9.23"
 
 LOCALE_GEN_FILE = Path(os.environ.get("NAS_LOCALE_GEN", "/etc/locale.gen"))
 LOCALE_CONF_FILE = Path(os.environ.get("NAS_LOCALE_CONF", "/etc/locale.conf"))
@@ -2249,6 +2249,291 @@ def iscsi_detail_lines(target: dict) -> list[str]:
     return lines
 
 
+# ---------------------------------------------------------------- firewall (ufw)
+
+UFW_SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:/_-]{0,63}$")
+UFW_SOURCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:/_-]{0,63}$")
+UFW_PRESETS = [
+    ("Samba", [(spec, "Samba") for spec in
+               ("137/udp", "138/udp", "139/tcp", "445/tcp")]),
+    ("iSCSI", [("3260/tcp", "iSCSI")]),
+    ("网络发现 (wsdd2)", [(spec, "wsdd2") for spec in
+                          ("3702/tcp", "3702/udp", "5355/tcp", "5355/udp")]),
+]
+
+
+def ufw_available() -> bool:
+    return shutil.which("ufw") is not None
+
+
+def _require_ufw() -> None:
+    if not ufw_available():
+        raise NasError("未安装 ufw，请先到「依赖检查 / 安装」安装「防火墙 (ufw)」")
+
+
+def ufw_status_output() -> str:
+    if not ufw_available():
+        return ""
+    proc = run(["ufw", "status", "verbose"], check=False)
+    return (proc.stdout or proc.stderr).strip()
+
+
+def ufw_active() -> bool:
+    if not ufw_available():
+        return False
+    proc = run(["ufw", "status"], check=False)
+    text = (proc.stdout or proc.stderr) or ""
+    return "Status: active" in text
+
+
+def ufw_status_info() -> dict:
+    text = ufw_status_output()
+    active = "Status: active" in text
+    incoming = outgoing = "?"
+    match = re.search(
+        r"Default:\s*(\S+)\s*\(incoming\),\s*(\S+)\s*\(outgoing\)", text)
+    if match:
+        incoming, outgoing = match.group(1), match.group(2)
+    return {"active": active, "incoming": incoming, "outgoing": outgoing,
+            "text": text, "rules": ufw_numbered_rules() if active else []}
+
+
+def ufw_numbered_rules() -> list[tuple[str, str]]:
+    if not ufw_available():
+        return []
+    proc = run(["ufw", "status", "numbered"], check=False)
+    rules: list[tuple[str, str]] = []
+    for line in (proc.stdout or "").splitlines():
+        match = re.match(r"^\[\s*(\d+)\]\s+(.*)$", line.strip())
+        if match:
+            rules.append((match.group(1), match.group(2).strip()))
+    return rules
+
+
+def sshd_ports() -> list[str]:
+    """读取 sshd 实际监听端口，避免开启防火墙后把 SSH 挡住。"""
+    ports: set[str] = set()
+    if shutil.which("sshd"):
+        proc = run(["sshd", "-T"], check=False)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if line.lower().startswith("port "):
+                    value = line.split(None, 1)[1].strip()
+                    if value.isdigit():
+                        ports.add(value)
+    if not ports:
+        ports.add("22")
+    return sorted(ports, key=int)
+
+
+def ufw_add_rule(action: str, spec: str, source: str = "",
+                 comment: str = "", quiet: bool = False) -> str:
+    _require_ufw()
+    if action not in {"allow", "deny", "reject", "limit"}:
+        raise NasError(f"不支持的规则动作: {action}")
+    spec = spec.strip()
+    source = source.strip()
+    comment = comment.strip()
+    if not spec or not UFW_SPEC_RE.fullmatch(spec):
+        raise NasError("规则格式示例：22、22/tcp、8000:8100/tcp")
+    args = ["ufw", action]
+    if source:
+        if not UFW_SOURCE_RE.fullmatch(source):
+            raise NasError("来源格式示例：192.168.50.0/24 或 192.168.50.21")
+        if "/" in spec:
+            port, proto = spec.split("/", 1)
+        else:
+            port, proto = spec, ""
+        if proto and proto not in {"tcp", "udp"}:
+            raise NasError("协议只能是 tcp 或 udp")
+        args += ["from", source, "to", "any", "port", port]
+        if proto:
+            args += ["proto", proto]
+    else:
+        args.append(spec)
+    if comment:
+        args += ["comment", comment]
+    proc = run(args, check=False)
+    output = (proc.stdout + proc.stderr).strip()
+    if proc.returncode != 0:
+        raise NasError(f"ufw {action} 失败: {output}")
+    if not quiet:
+        print(output or f"已添加规则: {spec}")
+    return output
+
+
+def ufw_apply_presets(include_ssh: bool = True) -> list[str]:
+    _require_ufw()
+    specs: list[str] = []
+    if include_ssh:
+        for port in sshd_ports():
+            spec = f"{port}/tcp"
+            ufw_add_rule("allow", spec, comment="SSH", quiet=True)
+            specs.append(spec)
+    for _, entries in UFW_PRESETS:
+        for spec, comment in entries:
+            ufw_add_rule("allow", spec, comment=comment, quiet=True)
+            specs.append(spec)
+    return specs
+
+
+def cmd_firewall_enable(allow_common: bool = True) -> None:
+    _require_ufw()
+    need_root()
+    if ufw_active():
+        print("防火墙已开启")
+        return
+    for port in sshd_ports():
+        ufw_add_rule("allow", f"{port}/tcp", comment="SSH", quiet=True)
+    if allow_common:
+        ufw_apply_presets(include_ssh=False)
+    for args in (["ufw", "default", "deny", "incoming"],
+                 ["ufw", "default", "allow", "outgoing"]):
+        proc = run(args, check=False)
+        if proc.returncode != 0:
+            detail = (proc.stdout + proc.stderr).strip()
+            raise NasError(f"{' '.join(args)} 失败: {detail}")
+    proc = run(["ufw", "--force", "enable"], check=False)
+    if proc.returncode != 0:
+        detail = (proc.stdout + proc.stderr).strip()
+        raise NasError(f"开启防火墙失败: {detail}")
+    run(["systemctl", "enable", "ufw"], check=False)
+    print((proc.stdout or "").strip())
+    print("防火墙已开启（默认拒绝入站，允许出站）")
+
+
+def cmd_firewall_disable() -> None:
+    _require_ufw()
+    need_root()
+    proc = run(["ufw", "disable"], check=False)
+    if proc.returncode != 0:
+        detail = (proc.stdout + proc.stderr).strip()
+        raise NasError(f"关闭防火墙失败: {detail}")
+    print((proc.stdout or "").strip())
+
+
+def cmd_firewall_delete(index: str) -> None:
+    _require_ufw()
+    need_root()
+    if not index.isdigit():
+        raise NasError("规则编号无效")
+    proc = run(["ufw", "--force", "delete", index], check=False)
+    if proc.returncode != 0:
+        detail = (proc.stdout + proc.stderr).strip()
+        raise NasError(f"删除规则失败: {detail}")
+    print((proc.stdout or "").strip())
+
+
+def firewall_preset_summary() -> list[str]:
+    lines = [f"SSH ({', '.join(sshd_ports())})"]
+    for name, entries in UFW_PRESETS:
+        lines.append(f"{name}: {', '.join(spec for spec, _ in entries)}")
+    return lines
+
+
+def ui_firewall_menu() -> None:
+    while True:
+        if not ufw_available():
+            info = ["ufw 未安装", "请到「依赖检查 / 安装」安装「防火墙 (ufw)」"]
+            choice = select_one("防火墙管理 (ufw)", [
+                ("刷新状态", "refresh"),
+                ("返回", "back"),
+            ], info=info)
+            if choice in (None, "back"):
+                return
+            continue
+
+        state = ufw_status_info()
+        info = [
+            f"状态 {'已开启' if state['active'] else '未开启'}",
+            f"默认入站 {state['incoming']} · 出站 {state['outgoing']}",
+            f"规则 {len(state['rules'])} 条",
+        ]
+        options = [
+            ("查看状态 / 规则", "status"),
+            ("关闭防火墙" if state["active"] else "开启防火墙", "toggle"),
+            ("允许端口 / 来源", "allow"),
+            ("拒绝端口 / 来源", "deny"),
+            ("删除规则", "delete"),
+            ("一键放行常用 NAS 服务", "presets"),
+            ("刷新状态", "refresh"),
+            ("返回", "back"),
+        ]
+        choice = select_one("防火墙管理 (ufw)", options, info=info)
+        if choice in (None, "back"):
+            return
+        if choice == "refresh":
+            continue
+
+        try:
+            if choice == "status":
+                print(ufw_status_output())
+                rules = ufw_numbered_rules()
+                if rules:
+                    print("\n编号规则：")
+                    for num, text in rules:
+                        print(f"  [{num}] {text}")
+            elif choice == "toggle":
+                if state["active"]:
+                    if not ask_confirm("关闭防火墙后所有入站端口都会放行，继续？", False):
+                        print("已取消")
+                    else:
+                        cmd_firewall_disable()
+                else:
+                    if not ask_confirm(
+                        "开启后默认拒绝所有入站连接，会自动放行 SSH，继续？", True):
+                        print("已取消")
+                    else:
+                        allow_common = ask_confirm(
+                            "同时放行常用 NAS 服务（Samba / iSCSI / 网络发现）？", True)
+                        if allow_common is None:
+                            print("已取消")
+                        else:
+                            cmd_firewall_enable(allow_common=allow_common)
+            elif choice in {"allow", "deny"}:
+                action = choice
+                spec = ask_text("端口/协议（如 8181、8181/tcp、8000:8100/tcp）")
+                if not spec:
+                    print("已取消")
+                else:
+                    source = ask_text("来源 IP/网段（留空表示任意）", "")
+                    comment = ask_text("备注（可空）", "")
+                    verb = "允许" if action == "allow" else "拒绝"
+                    desc = f"{spec}" + (f" 来自 {source}" if source else "")
+                    if not ask_confirm(f"{verb} {desc}？", True):
+                        print("已取消")
+                    else:
+                        ufw_add_rule(action, spec, source, comment)
+            elif choice == "delete":
+                rules = ufw_numbered_rules()
+                if not rules:
+                    print("没有可删除的规则。")
+                else:
+                    selected = select_one(
+                        "选择要删除的规则",
+                        [(f"[{num}] {text}", num) for num, text in rules],
+                    )
+                    if selected is not None:
+                        if ask_confirm(f"删除规则 [{selected}]？", False):
+                            cmd_firewall_delete(selected)
+                        else:
+                            print("已取消")
+            elif choice == "presets":
+                print("将放行：")
+                for line in firewall_preset_summary():
+                    print("  " + line)
+                if ask_confirm("添加这些常用 NAS 服务规则？", True):
+                    specs = ufw_apply_presets(include_ssh=True)
+                    print("已放行: " + "、".join(specs))
+                else:
+                    print("已取消")
+        except NasError as exc:
+            print(f"错误: {exc}")
+        pause()
+
+
+# ---------------------------------------------------------------- firewall end
+
 def cmd_zfs_zvol(args) -> tuple[str, Path]:
     need_root()
     parent = args.parent.strip().strip("/")
@@ -2449,6 +2734,13 @@ DEPENDENCIES = [
         "services": ["docker", "containerd"],
         "optional": True,
     },
+    {
+        "key": "ufw", "name": "防火墙 (ufw)",
+        "packages": ["ufw"],
+        "commands": ["ufw"],
+        "services": [],
+        "optional": True,
+    },
 ]
 
 
@@ -2473,6 +2765,8 @@ def dependency_status() -> list[dict]:
             detail = "已安装 · hdparm"
         elif dep["key"] == "docker" and ok:
             detail = f"已安装 · 服务 {_service_state('docker')}"
+        elif dep["key"] == "ufw" and ok:
+            detail = f"已安装 · 防火墙 {'已开启' if ufw_active() else '未开启'}"
         elif not ok:
             detail = "未安装" + ("（可选）" if dep["optional"] else "")
 
@@ -5173,6 +5467,7 @@ UI_GROUPS = [
         ("硬盘管理", "disk_menu"),
     ]),
     ("系统", [
+        ("防火墙管理 (ufw)", "firewall_menu"),
         ("依赖检查 / 安装", "deps_menu"),
         ("系统集成 / 一键配置", "system_menu"),
         ("退出", "quit"),
@@ -7320,6 +7615,11 @@ def boot_guard() -> int:
 
 def system_status_lines() -> list[str]:
     lines = []
+    if ufw_available():
+        lines.append(
+            f"防火墙    {'已开启' if ufw_active() else '未开启'} · ufw")
+    else:
+        lines.append("防火墙    ufw 未安装")
     installed = GUARD_UNIT.exists()
     enabled = _unit_state("nas-lock-guard.service", "is-enabled") if installed else "未安装"
     active = _unit_state("nas-lock-guard.service", "is-active") if installed else "-"
@@ -7498,6 +7798,7 @@ MENU = [
     ("iSCSI 管理", "iscsi_menu"),
     ("ZFS 管理", "zfs_menu"),
     ("硬盘管理", "disk_menu"),
+    ("防火墙管理", "firewall_menu"),
     ("依赖检查 / 安装", "deps_menu"),
     ("系统集成 / 一键配置", "system_menu"),
 ]
@@ -7507,6 +7808,7 @@ HANDLERS = {
     "iscsi_menu": ui_iscsi_menu,
     "zfs_menu": ui_zfs_menu,
     "disk_menu": ui_disk_menu,
+    "firewall_menu": ui_firewall_menu,
     "deps_menu": ui_deps_menu,
     "system_menu": ui_system_menu,
 }
@@ -7626,6 +7928,8 @@ def main_info_lines() -> list[str]:
         discovery = "未配置"
 
     lines = [f"SMB    {shares} 个共享 · {users} 个用户 · 网络发现 {discovery}"]
+    if ufw_available():
+        lines.append(f"防火墙  {'已开启' if ufw_active() else '未开启'}")
     locked_shares = load_locked_share_state()
     if locked_shares:
         lines.append(

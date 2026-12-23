@@ -2,7 +2,7 @@
 
 一个单文件、纯交互式的 Samba 管理工具。只依赖 Python 3 标准库，不需要 Web 服务、数据库或后台进程。
 
-当前版本：**9.22**。
+当前版本：**9.23**。
 
 ```
 /usr/local/bin/nas
@@ -23,6 +23,7 @@
 | 加密联动 | 未解锁时临时隐藏 SMB 共享、停止导出 iSCSI LUN；解锁后自动挂载/恢复并校验 |
 | 依赖 | 检查 ZFS / SMB / iSCSI / wsdd2，按缺失项安装 |
 | 系统集成 | 一键安装依赖、启用服务、安装开机保护、设置 canmount=noauto、mask 自动解锁服务、设置中文环境 zh_CN.UTF-8 |
+| 防火墙 | 安装 ufw，交互式开启/关闭、查看规则、允许/拒绝端口与来源、删除规则、一键放行常用 NAS 服务 |
 | 网络发现 | 开关 NetBIOS + WS-Discovery（让 NAS 出现在 Windows「网络」） |
 | 安全 | 写入前 testparm 校验、自动备份、原子替换、热加载 |
 
@@ -138,6 +139,13 @@ nas
 │  ├─ 机械硬盘休眠      ← 按盘设置空闲休眠/立即休眠/推送提醒
 │  ├─ 创建 ZFS 池       ← stripe/mirror/raidz1/2/3
 │  ├─ 导入 ZFS 池       ← 可强制导入
+│  └─ 返回
+├─ 防火墙管理 (ufw)
+│  ├─ 查看状态 / 规则
+│  ├─ 开启 / 关闭防火墙
+│  ├─ 允许 / 拒绝 端口与来源
+│  ├─ 删除规则
+│  ├─ 一键放行常用 NAS 服务
 │  └─ 返回
 ├─ 依赖检查 / 安装
 │  ├─ 一键配置本机（安装依赖 + 开机保护）
@@ -935,6 +943,17 @@ zpool create -f -m /mnt/<池名> \
 - 导入后执行一次 iSCSI 锁定状态刷新
 - 加密数据集仍然保持锁定，需要到「ZFS 管理 → 密钥管理」解锁
 
+## 防火墙管理 (ufw)
+
+主菜单「防火墙管理 (ufw)」提供简单的 UFW 交互管理。安装 `ufw` 包时不会自动开启防火墙，避免误挡 SMB / iSCSI / SSH。
+
+- 查看状态 / 规则：显示 `ufw status verbose` 和带编号的规则列表
+- 开启防火墙：默认策略设为入站 `deny`、出站 `allow`，并在开启前自动放行 SSH（读取 sshd 实际端口）；可选同时放行 Samba（137/138/udp、139/445/tcp）、iSCSI（3260/tcp）、网络发现（3702/5355 tcp+udp）
+- 关闭防火墙：明确确认后执行 `ufw disable`
+- 允许 / 拒绝：输入端口或范围（如 `8181`、`8181/tcp`、`8000:8100/tcp`）、可选的来源 IP/网段和备注；执行对应的 `ufw allow` / `ufw deny`
+- 删除规则：按 `ufw status numbered` 编号选择删除
+- 一键放行常用 NAS 服务：添加 SSH、Samba、iSCSI、网络发现规则，重复执行会跳过已有规则
+
 ## 依赖检查 / 安装
 
 主菜单「依赖检查 / 安装」会实时显示：
@@ -967,6 +986,7 @@ systemctl enable --now <services>
 | 硬盘工具 | `smartmontools` | 无（可选） |
 | 休眠工具 | `hdparm` | 无（可选） |
 | Docker | `docker.io`、`docker-cli`、`docker-compose` | `docker`、`containerd`（可选） |
+| 防火墙 | `ufw` | 无（可选，安装后不自动开启） |
 
 注意：
 
