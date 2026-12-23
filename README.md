@@ -2,7 +2,7 @@
 
 一个单文件、纯交互式的 Samba 管理工具。只依赖 Python 3 标准库，不需要 Web 服务、数据库或后台进程。
 
-当前版本：**9.16**。
+当前版本：**9.19**。
 
 ```
 /usr/local/bin/nas
@@ -38,6 +38,8 @@ apt install python3 \
 ```
 
 脚本的一键安装会自动给 Debian 源补 `contrib`，并安装 `zfs-dkms` 和当前内核头文件。
+
+安装 SMB（`samba`）时会自动把 Debian 默认 `smb.conf` 里的 `[homes]` 段整段注释掉，不会为每个 Samba 用户自动生成同名的家目录共享。
 
 `e2fsprogs` 提供 `chattr`，用于锁住未挂载的加密数据集挂载点。
 

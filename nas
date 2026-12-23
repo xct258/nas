@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.18"
+VERSION = "9.19"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 BACKUP_DIR = Path(os.environ.get("NAS_BACKUP_DIR", "/var/backups/nas"))
@@ -457,6 +457,59 @@ def reload_share_security() -> None:
     proc = run(["systemctl", "restart", "smbd"], check=False)
     if proc.returncode != 0:
         run(["smbcontrol", "smbd", "reload-config"], check=False)
+
+
+def disable_default_homes_share() -> bool:
+    """注释掉 Debian 默认 smb.conf 的 [homes] 段，避免每个用户自动出现家目录共享。"""
+    if not SMB_CONF.exists():
+        return False
+    text = SMB_CONF.read_text(encoding="utf-8", errors="surrogateescape")
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    in_homes = False
+    changed = False
+    for line in lines:
+        match = SECTION_RE.match(line)
+        if match:
+            in_homes = match.group(1).strip().lower() == "homes"
+            if in_homes:
+                changed = True
+        if in_homes:
+            if line.strip():
+                newline = ""
+                body = line
+                if body.endswith("\r\n"):
+                    body, newline = body[:-2], "\r\n"
+                elif body.endswith("\n"):
+                    body, newline = body[:-1], "\n"
+                out.append("# " + body + newline)
+            else:
+                out.append(line)
+        else:
+            out.append(line)
+    if not changed:
+        return False
+
+    content = "".join(out)
+    tmp = SMB_CONF.with_name(f".{SMB_CONF.name}.nas-tmp")
+    with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+    shutil.copymode(SMB_CONF, tmp)
+    problems = validate_conf(tmp)
+    if problems:
+        tmp.unlink(missing_ok=True)
+        raise NasError("配置校验失败，未写入:\n  " + "\n  ".join(problems))
+
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+    shutil.copy2(SMB_CONF, BACKUP_DIR / f"{SMB_CONF.name}.{stamp}.bak")
+    prune_backups()
+    os.replace(tmp, SMB_CONF)
+    if not SKIP_RELOAD and shutil.which("smbcontrol"):
+        reload_samba()
+    return True
 
 
 # ---------------------------------------------------------------- locked state
@@ -2406,6 +2459,9 @@ def cmd_deps_install(args) -> None:
     run(["env", "DEBIAN_FRONTEND=noninteractive",
          "apt-get", "install", "-y", "--no-install-recommends", *packages],
         check=True, timeout=1800)
+
+    if "smb" in keys and disable_default_homes_share():
+        print("已注释 smb.conf 默认 [homes] 家目录共享")
 
     for dep in selected:
         for service in dep["services"]:
