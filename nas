@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.20"
+VERSION = "9.21"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 BACKUP_DIR = Path(os.environ.get("NAS_BACKUP_DIR", "/var/backups/nas"))
@@ -2343,7 +2343,7 @@ DEPENDENCIES = [
     },
     {
         "key": "docker", "name": "Docker",
-        "packages": ["docker.io", "docker-compose"],
+        "packages": ["docker.io", "docker-cli", "docker-compose"],
         "commands": ["docker", "docker-compose"],
         "services": ["docker", "containerd"],
         "optional": True,
