@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.24"
+VERSION = "9.25"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 LOCALE_GEN_FILE = Path(os.environ.get("NAS_LOCALE_GEN", "/etc/locale.gen"))
@@ -983,8 +983,7 @@ def apply_visibility(share: str, path: str, hide: bool, extras: list[str], writa
     accounts = samba_account_names()
     authorized = [name for name in acl_user_names(Path(path)) if name in accounts]
     extras = [name for name in extras if name in accounts]
-    if hide and not authorized:
-        raise NasError("共享根目录还没有具名用户 ACL，无法确定谁有权限；请先设置权限")
+    no_authorized = hide and not authorized
 
     conf = SmbConf(SMB_CONF).load()
     # 不使用 valid users：它会让不在名单里的“额外可见”用户也无法枚举。
@@ -1009,7 +1008,12 @@ def apply_visibility(share: str, path: str, hide: bool, extras: list[str], writa
             for name in extras
             if name not in authorized
         ]
-        run(["sharesec", "-s", str(SMB_CONF), share, "-R", ",".join(parts)], check=True)
+        if parts:
+            run(["sharesec", "-s", str(SMB_CONF), share, "-R", ",".join(parts)], check=True)
+        else:
+            # 还没有任何具名 ACL：先对所有人拒绝，设置权限后自动可见
+            run(["sharesec", "-s", str(SMB_CONF), share, "-R",
+                 "S-1-1-0:DENIED/0x0/FULL"], check=True)
         state[share] = [name for name in extras if name not in authorized]
     else:
         clear_share_acl(share)
@@ -1017,6 +1021,13 @@ def apply_visibility(share: str, path: str, hide: bool, extras: list[str], writa
     save_visibility(state)
     reload_share_security()
     report("已更新可见性", share, result)
+    if no_authorized:
+        if state[share]:
+            print("提示：共享目录还没有具名用户 ACL，当前仅对额外显示用户可见；"
+                  "请先在「设置权限」中授权，授权后会自动刷新共享可见性。")
+        else:
+            print("提示：共享目录还没有具名用户 ACL，当前对所有人隐藏；"
+                  "请先在「设置权限」中授权，授权后会自动刷新共享可见性。")
 
 
 def cmd_share_add(args) -> None:
@@ -1052,8 +1063,6 @@ def cmd_share_add(args) -> None:
             raise NasError(f"无法设置 {path} 的属主/权限: {exc.strerror or exc}") from None
 
     hide = getattr(args, "hide_visibility", None)
-    if hide and not acl_user_names(path):
-        raise NasError("共享目录还没有具名用户 ACL，无法确定谁有权限；请先创建共享并设置权限")
 
     conf.upsert(name, values)
     result = conf.save()
