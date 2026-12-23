@@ -2,7 +2,7 @@
 
 一个单文件、纯交互式的 Samba 管理工具。只依赖 Python 3 标准库，不需要 Web 服务、数据库或后台进程。
 
-当前版本：**9.21**。
+当前版本：**9.22**。
 
 ```
 /usr/local/bin/nas
@@ -22,7 +22,7 @@
 | 硬盘 | 磁盘列表、SMART、机械硬盘休眠/状态监控/异常唤醒保护/推送提醒、系统盘/ZFS 池空间监控、创建/导入 ZFS 池 |
 | 加密联动 | 未解锁时临时隐藏 SMB 共享、停止导出 iSCSI LUN；解锁后自动挂载/恢复并校验 |
 | 依赖 | 检查 ZFS / SMB / iSCSI / wsdd2，按缺失项安装 |
-| 系统集成 | 一键安装依赖、启用服务、安装开机保护、设置 canmount=noauto、mask 自动解锁服务 |
+| 系统集成 | 一键安装依赖、启用服务、安装开机保护、设置 canmount=noauto、mask 自动解锁服务、设置中文环境 zh_CN.UTF-8 |
 | 网络发现 | 开关 NetBIOS + WS-Discovery（让 NAS 出现在 Windows「网络」） |
 | 安全 | 写入前 testparm 校验、自动备份、原子替换、热加载 |
 
@@ -146,7 +146,8 @@ nas
 │  ├─ 刷新状态
 │  └─ 返回
 ├─ 系统集成 / 一键配置
-│  ├─ 一键配置本机（含缺失依赖）
+│  ├─ 一键配置本机（含缺失依赖 + 中文环境）
+│  ├─ 设置中文环境 (zh_CN.UTF-8)
 │  ├─ 重新应用锁定状态
 │  ├─ 刷新状态
 │  └─ 返回
@@ -523,14 +524,15 @@ canmount=noauto
 
 主菜单「系统集成 / 一键配置」用于新机器初始化，也可以随时重复执行：
 
-1. 检查依赖，缺失的可以直接安装
-2. 给所有加密数据集设置 `canmount=noauto`
-3. 存在 `keylocation=prompt` 的加密数据集时，自动 `mask zfs-load-key.service`
-4. 写入并启用 `nas-lock-guard.service`、`nas-hdd-sleep.service`、`nas-hdd-monitor.service`
-5. 给 `smbd` / `nmbd` / `wsdd2` / `rtslib-fb-targetctl` 安装依赖 guard 的 systemd drop-in
-6. 启用 `smbd`、`nmbd`、`wsdd2`、`rtslib-fb-targetctl`、`zfs-import-cache`、`zfs-mount`、`zfs-zed`
-7. 生成/同步 `/var/lib/nas/iscsi-desired.json`
-8. 清理旧版 SMB 锁定配置，并按当前加密状态停用/恢复共享、隐藏/恢复 iSCSI
+1. 设置 Debian 系统语言为简体中文 `zh_CN.UTF-8`：启用 `/etc/locale.gen` 中的 `zh_CN.UTF-8 UTF-8` 并执行 `locale-gen`，写入 `/etc/locale.conf`（`/etc/default/locale` 通常链接到这里）；缺少 `locales` 包时会自动安装
+2. 检查依赖，缺失的可以直接安装
+3. 给所有加密数据集设置 `canmount=noauto`
+4. 存在 `keylocation=prompt` 的加密数据集时，自动 `mask zfs-load-key.service`
+5. 写入并启用 `nas-lock-guard.service`、`nas-hdd-sleep.service`、`nas-hdd-monitor.service`
+6. 给 `smbd` / `nmbd` / `wsdd2` / `rtslib-fb-targetctl` 安装依赖 guard 的 systemd drop-in
+7. 启用 `smbd`、`nmbd`、`wsdd2`、`rtslib-fb-targetctl`、`zfs-import-cache`、`zfs-mount`、`zfs-zed`
+8. 生成/同步 `/var/lib/nas/iscsi-desired.json`
+9. 清理旧版 SMB 锁定配置，并按当前加密状态停用/恢复共享、隐藏/恢复 iSCSI
 
 开机保护单元：
 

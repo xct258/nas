@@ -53,9 +53,11 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.21"
+VERSION = "9.22"
 
-SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
+LOCALE_GEN_FILE = Path(os.environ.get("NAS_LOCALE_GEN", "/etc/locale.gen"))
+LOCALE_CONF_FILE = Path(os.environ.get("NAS_LOCALE_CONF", "/etc/locale.conf"))
+CHINESE_LOCALE = "zh_CN.UTF-8"
 BACKUP_DIR = Path(os.environ.get("NAS_BACKUP_DIR", "/var/backups/nas"))
 STATE_DIR = Path(os.environ.get("NAS_STATE_DIR", "/var/lib/nas"))
 STATE_FILE = STATE_DIR / "visibility.json"
@@ -1229,6 +1231,105 @@ def ensure_smb_coherence() -> None:
     if block.params().get("kernel oplocks", "").lower() not in {"yes", "true", "1", "on"}:
         conf.upsert("global", {"kernel oplocks": "yes"})
         conf.save()
+
+
+def _write_locale_file(path: Path, content: str) -> None:
+    tmp = path.with_name(f".{path.name}.nas-tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+    if path.exists():
+        shutil.copymode(path, tmp)
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+        shutil.copy2(path, BACKUP_DIR / f"{path.name}.{stamp}.bak")
+        prune_backups()
+    os.replace(tmp, path)
+
+
+def current_system_lang() -> str:
+    try:
+        for line in LOCALE_CONF_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if line.startswith("LANG="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return ""
+
+
+def locale_installed() -> bool:
+    proc = run(["locale", "-a"], check=False)
+    return any(line.strip().lower().replace("-", "") == "zh_cn.utf8"
+               for line in proc.stdout.splitlines())
+
+
+def configure_chinese_locale() -> bool:
+    """把 Debian 系统语言设置为简体中文 zh_CN.UTF-8。返回是否有变更。"""
+    if not shutil.which("locale-gen"):
+        print("正在安装 locales…")
+        run(["apt-get", "update"], check=False, timeout=300)
+        run(["env", "DEBIAN_FRONTEND=noninteractive",
+             "apt-get", "install", "-y", "--no-install-recommends", "locales"],
+            check=True, timeout=900)
+
+    # 启用 /etc/locale.gen 中的 zh_CN.UTF-8 并生成 locale
+    if LOCALE_GEN_FILE.exists():
+        lines = LOCALE_GEN_FILE.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    else:
+        lines = []
+    target_re = re.compile(r"^\s*#?\s*zh_CN\.UTF-8\s+UTF-8\s*$", re.IGNORECASE)
+    found = False
+    changed_gen = False
+    new_lines: list[str] = []
+    for line in lines:
+        if target_re.match(line):
+            found = True
+            if line.lstrip().startswith("#"):
+                new_lines.append("zh_CN.UTF-8 UTF-8")
+                changed_gen = True
+            else:
+                new_lines.append(line)
+        else:
+            new_lines.append(line)
+    if not found:
+        new_lines.append("zh_CN.UTF-8 UTF-8")
+        changed_gen = True
+    if changed_gen:
+        _write_locale_file(LOCALE_GEN_FILE, "\n".join(new_lines) + "\n")
+
+    changed = changed_gen
+    if changed_gen or not locale_installed():
+        print("正在生成 zh_CN.UTF-8 locale…")
+        run(["locale-gen"], check=True, timeout=300)
+        changed = True
+
+    # 写入系统默认语言，保留其它 LC_* 设置但去掉会覆盖 LANG 的 LC_ALL
+    conf_lines: list[str] = []
+    if LOCALE_CONF_FILE.exists():
+        conf_lines = LOCALE_CONF_FILE.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    out: list[str] = []
+    has_lang = False
+    for line in conf_lines:
+        stripped = line.strip()
+        if stripped.startswith("LANG="):
+            if not has_lang:
+                out.append(f"LANG={CHINESE_LOCALE}")
+                has_lang = True
+            continue
+        if stripped.startswith("LC_ALL="):
+            out.append(f"LC_ALL={CHINESE_LOCALE}")
+            continue
+        out.append(line)
+    if not has_lang:
+        out.insert(0, f"LANG={CHINESE_LOCALE}")
+    new_conf = "\n".join(out) + "\n"
+    old_conf = LOCALE_CONF_FILE.read_text(encoding="utf-8", errors="surrogateescape") if LOCALE_CONF_FILE.exists() else ""
+    if new_conf != old_conf:
+        _write_locale_file(LOCALE_CONF_FILE, new_conf)
+        changed = True
+    return changed
 
 
 def ensure_share_exec_defaults() -> None:
@@ -7252,6 +7353,10 @@ def system_status_lines() -> list[str]:
         suffix = "" if key_state == "masked" else "（建议 masked）"
         lines.append(f"自动解锁  {key_state}{suffix}")
 
+    lang = current_system_lang()
+    lang_state = "已设置" if lang == CHINESE_LOCALE and locale_installed() else "未设置"
+    lines.append(f"中文环境  {lang_state} · 当前 {lang or '未设置'}")
+
     if zfs_available():
         try:
             rows = [row for row in zfs_encrypted_datasets()
@@ -7287,6 +7392,8 @@ def cmd_system_integrate(args) -> None:
     # 升级后统一收敛共享策略：去掉 guest，应用新的文件/执行位规则
     ensure_no_guest_shares()
     ensure_share_exec_defaults()
+
+    locale_changed = configure_chinese_locale()
 
     encrypted = zfs_encrypted_datasets() if zfs_available() else []
     noauto = 0
@@ -7336,6 +7443,7 @@ def cmd_system_integrate(args) -> None:
 
     print("系统集成完成")
     print(f"  canmount=noauto 新设置 {noauto} 个数据集")
+    print(f"  中文环境 {CHINESE_LOCALE}" + ("（已更新）" if locale_changed else ""))
     print(f"  开机保护服务 {'、'.join(enabled) if enabled else '无'}")
     print(f"  开机保护单元 {GUARD_UNIT}")
     print(f"  硬盘休眠单元 {HDD_SLEEP_UNIT}")
@@ -7357,7 +7465,8 @@ def run_one_click_setup() -> None:
 def ui_system_menu() -> None:
     while True:
         choice = select_one("系统集成 / 一键配置", [
-            ("一键配置本机（含缺失依赖）", "setup"),
+            ("一键配置本机（含缺失依赖 + 中文环境）", "setup"),
+            ("设置中文环境 (zh_CN.UTF-8)", "locale"),
             ("重新应用锁定状态", "apply"),
             ("刷新状态", "refresh"),
             ("返回", "back"),
@@ -7369,6 +7478,9 @@ def ui_system_menu() -> None:
         try:
             if choice == "setup":
                 run_one_click_setup()
+            elif choice == "locale":
+                changed = configure_chinese_locale()
+                print(f"中文环境 {CHINESE_LOCALE}" + ("（已更新）" if changed else "（原本已设置）"))
             else:
                 locked, targets, stores = guard_actions(reload=True)
                 print(f"锁定挂载点 {locked}，隐藏 target {len(targets)}，"
