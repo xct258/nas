@@ -215,7 +215,7 @@ SMB 管理 → 用户管理 提供：
 - "有权限"自动读取共享根目录 `getfacl` 的具名用户（不含 root 和数字 UID）
 - 共享根目录没有具名用户 ACL 时，无法开启"仅授权用户可见"
 - 额外显示的用户需要 Samba 账户
-- 修改共享 ACL 后会执行 `systemctl reload smbd`，否则枚举缓存不会刷新
+- 修改共享 ACL 后会执行 `systemctl restart smbd`，否则共享枚举/ACL 缓存可能不会刷新（仅 reload 在 Samba 4.22 下可能不生效）
 - 额外名单保存在 `/var/lib/nas/visibility.json`（`NAS_STATE_DIR` 可改）
 - 改名时共享 ACL 和额外名单一起迁移
 

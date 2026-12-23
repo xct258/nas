@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.17"
+VERSION = "9.18"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 BACKUP_DIR = Path(os.environ.get("NAS_BACKUP_DIR", "/var/backups/nas"))
@@ -449,10 +449,14 @@ def reload_samba() -> None:
 
 
 def reload_share_security() -> None:
-    """sharesec 修改后必须 SIGHUP，smbcontrol reload-config 不会刷新共享 SD。"""
+    """sharesec 修改后重启 smbd，彻底刷新共享 ACL/枚举缓存。
+    仅 reload（SIGHUP）时 Samba 4.22 可能仍沿用旧缓存，导致有权限用户看不到共享。
+    """
     if SKIP_RELOAD:
         return
-    run(["systemctl", "reload", "smbd"], check=False)
+    proc = run(["systemctl", "restart", "smbd"], check=False)
+    if proc.returncode != 0:
+        run(["smbcontrol", "smbd", "reload-config"], check=False)
 
 
 # ---------------------------------------------------------------- locked state
