@@ -53,7 +53,7 @@ try:
 except ImportError:  # 极少见：无 curses 的 Python 环境退回原来的 ANSI 界面
     curses = None
 
-VERSION = "9.27"
+VERSION = "9.28"
 
 SMB_CONF = Path(os.environ.get("NAS_SMB_CONF", "/etc/samba/smb.conf"))
 LOCALE_GEN_FILE = Path(os.environ.get("NAS_LOCALE_GEN", "/etc/locale.gen"))
@@ -7539,6 +7539,36 @@ TimeoutStartSec=180
 WantedBy=multi-user.target
 """
 
+FSTRIM_DROPIN_DIR = Path("/etc/systemd/system/fstrim.service.d")
+FSTRIM_DROPIN = FSTRIM_DROPIN_DIR / "zz-nas-system-root.conf"
+FSTRIM_DROPIN_TEXT = """[Service]
+ExecStart=
+ExecStart=/sbin/fstrim --verbose --quiet-unsupported /
+"""
+
+
+def install_fstrim_root_override() -> bool:
+    """让 fstrim.service 只对系统盘 / 执行，避免唤醒其他数据盘。"""
+    if not shutil.which("fstrim") and not Path("/sbin/fstrim").exists():
+        return False
+    need_root()
+    current = ""
+    try:
+        current = FSTRIM_DROPIN.read_text(encoding="utf-8")
+    except OSError:
+        pass
+    if current == FSTRIM_DROPIN_TEXT:
+        return False
+    FSTRIM_DROPIN_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = FSTRIM_DROPIN.with_name(FSTRIM_DROPIN.name + ".tmp")
+    tmp.write_text(FSTRIM_DROPIN_TEXT, encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, FSTRIM_DROPIN)
+    run(["systemctl", "daemon-reload"], check=False)
+    print("已限制 fstrim.service 仅作用于系统盘 /")
+    return True
+
+
 HDD_MONITOR_UNIT_TEXT = """[Unit]
 Description=NAS HDD sleep and ZFS space monitor
 After=zfs-import.target zfs-mount.service nas-hdd-sleep.service
@@ -7644,6 +7674,7 @@ def install_hdd_sleep_unit() -> None:
 
 
 def sync_hdd_monitor_service() -> None:
+    install_fstrim_root_override()
     if not HDD_MONITOR_UNIT.exists():
         return
     if load_hdd_sleep() or space_monitor_needed():
@@ -7787,6 +7818,7 @@ def cmd_system_integrate(args) -> None:
     ensure_share_exec_defaults()
 
     locale_changed = configure_chinese_locale()
+    install_fstrim_root_override()
 
     encrypted = zfs_encrypted_datasets() if zfs_available() else []
     noauto = 0

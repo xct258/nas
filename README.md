@@ -2,7 +2,7 @@
 
 一个单文件、纯交互式的 Samba 管理工具。只依赖 Python 3 标准库，不需要 Web 服务、数据库或后台进程。
 
-当前版本：**9.27**。
+当前版本：**9.28**。
 
 ```
 /usr/local/bin/nas
@@ -22,7 +22,7 @@
 | 硬盘 | 磁盘列表、SMART、机械硬盘休眠/状态监控/异常唤醒保护/推送提醒、系统盘/ZFS 池空间监控、创建/导入 ZFS 池 |
 | 加密联动 | 未解锁时临时隐藏 SMB 共享、停止导出 iSCSI LUN；解锁后自动挂载/恢复并校验 |
 | 依赖 | 检查 ZFS / SMB / iSCSI / wsdd2，按缺失项安装 |
-| 系统集成 | 一键安装依赖、启用服务、安装开机保护、设置 canmount=noauto、mask 自动解锁服务、设置中文环境 zh_CN.UTF-8 |
+| 系统集成 | 一键安装依赖、启用服务、安装开机保护、设置 canmount=noauto、mask 自动解锁服务、设置中文环境 zh_CN.UTF-8、限制 fstrim 仅作用于系统盘 |
 | 防火墙 | 安装 ufw，交互式开启/关闭、查看规则、允许/拒绝端口与来源、删除规则、一键放行常用 NAS 服务 |
 | 网络发现 | 开关 NetBIOS + WS-Discovery（让 NAS 出现在 Windows「网络」） |
 | 安全 | 写入前 testparm 校验、自动备份、原子替换、热加载 |
@@ -641,6 +641,8 @@ SMART 操作：
 ```
 
 设置入口：「硬盘管理 → 机械硬盘休眠」。
+
+配置硬盘休眠或执行系统集成时，会自动安装 systemd drop-in `/etc/systemd/system/fstrim.service.d/zz-nas-system-root.conf`，把 Debian 每周的 `fstrim.service` 限制为只对系统盘 `/` 执行 `/sbin/fstrim --verbose --quiet-unsupported /`，不再扫描 ZFS 数据池，避免定期唤醒机械硬盘。
 
 只列出 `rota=1` 的机械硬盘，例如：
 
